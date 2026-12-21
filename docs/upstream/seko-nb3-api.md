@@ -222,6 +222,12 @@ wasm 内部（Rust 编译，`aes-0.8.4` + `rsa-0.9.9` + `base64-0.22.1` + `num-b
 7. **生成耗时波动大**：16:9·1K 约 12~22s；1:1·1K 一次 53s ⇒ 轮询超时别设太短（本服务默认 120s）。
 8. **参考图 i2i 未打通**：`refNodeIds` 需要画布上已存在的图片节点（要走上上传/建节点链路，本次未取证）。
 9. **站点 wasm 更新**：`/wasm/version.json` 的 `filename` 带日期；换版本后必须重新核对 `wbg` 导入表与解密向量。
+10. **多图（count=2/4）节点级状态会「抢跑」**（2026-12-22 实测）：`node.genStatus` 已 `GENERATING_COMPLETED` 时，`generations[]` 里可能只有第 1 张完成（其余仍 `GENERATING`）。
+    判终态必须看 `generations` 全部完成（且条数达到 count），只看 `node.genStatus` 会提前返回 1 张、少报扣分。
+11. **`TIMEOUT` 是终态**（实测 3:4·1K·`backgroundType=3` 透明背景）：上游约 5 分钟后给 `node.genStatus=TIMEOUT`、`generations[0].genStatus=TIMEOUT`，
+    **`deductPoints` 仍为 1（照扣不退）**。轮询要认 `TIMEOUT` 为失败，别一直等到客户端超时。
+12. **`count` 单位是「张」**：`genExtraParams: {"count": 2, "imageQuality": 2}`；`count=2` 生成 2 条 `generations`，各自 `deductPoints=1`、各自 uuid 目录。
+13. **实际出图像素不是像素级吸附**：比例/档位只决定档位，真实像素由上游给（16:9·1K=1344×756、9:16=756×1344、21:9=1493×640、1:1=1024×1024、2K·16:9=2720×1530、4K·16:9=5440×3060）。
 
 ---
 
@@ -237,3 +243,7 @@ wasm 内部（Rust 编译，`aes-0.8.4` + `rsa-0.9.9` + `base64-0.22.1` + `num-b
 | 03:0x | 纯 HTTP `count=2`（+`backgroundType:1`） | 200，`generations[]` 2 条，扣 2 分 |
 | 03:10 | seko2api 端到端：`POST /v1/images/generations` size=16:9 | 21.9s，`size=1344x756` |
 | 03:11 | seko2api：默认 size + `response_format=b64_json` | 53.7s，`1024x1024`，b64 解码 JPEG 正常 |
+| 03:16~03:24 | 多形态实测 8 组（9:16 / 21:9 / 透明背景 / 2K / 4K / n=2 / n=4 / 像素写法） | 暴露两处缺陷：n>1 提前返回 1 张；透明背景上游 TIMEOUT 未识别 |
+| 03:17 | 画布 UI 下单 SekoVideo 2.0 720P·5s | CDP 抓到 `multi-ref-video`（非 `gen-video`）；约数分钟后出片 1344×768·h264+aac·5.167s·扣 10 分 |
+| 03:25 | 修复：`detailTerminal` 等齐 generations + `TIMEOUT` 归失败；复测 n=2 → 2 张/2 分、n=4 → 4 张/4 分 | 通过 |
+| 03:26 | seko2api v0.2 `/v1/videos` 480P·5s | 46s 完成，864×480，`/content` 860KB mp4 |

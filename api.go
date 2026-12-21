@@ -3,7 +3,10 @@ package main
 // api.go — 对外 HTTP 接口。
 //
 //	POST /v1/images/generations   OpenAI Images 风格（JSON；文生图；n=1/2/4；size 见 models.go ParseSize）
-//	GET  /v1/models               OpenAI 风格模型列表
+//	POST /v1/videos               视频生成任务（JSON；见 video.go）
+//	GET  /v1/videos/{id}          视频任务状态 / 结果
+//	GET  /v1/videos/{id}/content  视频成片下载
+//	GET  /v1/models               OpenAI 风格模型列表（图片 + 视频）
 //	GET  /healthz                 轻量健康检查（不碰上游）
 //
 // 错误一律 {"error":{"code":"<方舟码>","message":"..."}}；不回显上游地址/上游原始报文。
@@ -26,7 +29,7 @@ import (
 	"unicode/utf8"
 )
 
-const serviceVersion = "v0.1.0"
+const serviceVersion = "v0.2.0"
 
 type Service struct {
 	cfg      *Config
@@ -36,6 +39,9 @@ type Service struct {
 	acctSem  []chan struct{}
 	canvasMu sync.Mutex
 	canvasID map[string]string
+	// 视频任务（异步）：id → task；重启后丢失（id 即上游节点 id，可凭账号重新查询，但任务列表不落盘）。
+	videoMu sync.Mutex
+	videos  map[string]*videoTask
 }
 
 func NewService(cfg *Config, sk *Seko) *Service {
@@ -45,6 +51,7 @@ func NewService(cfg *Config, sk *Seko) *Service {
 		dl:       &http.Client{Timeout: 60 * time.Second},
 		acctSem:  make([]chan struct{}, len(cfg.Accounts)),
 		canvasID: map[string]string{},
+		videos:   map[string]*videoTask{},
 	}
 	for i := range svc.acctSem {
 		svc.acctSem[i] = make(chan struct{}, cfg.MaxConcurrentPerAccount)
@@ -55,6 +62,9 @@ func NewService(cfg *Config, sk *Seko) *Service {
 func (svc *Service) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/images/generations", svc.auth(svc.handleImagesGenerations))
+	mux.HandleFunc("POST /v1/videos", svc.auth(svc.handleVideoCreate))
+	mux.HandleFunc("GET /v1/videos/{id}", svc.auth(svc.handleVideoGet))
+	mux.HandleFunc("GET /v1/videos/{id}/content", svc.auth(svc.handleVideoContent))
 	mux.HandleFunc("GET /v1/models", svc.auth(svc.handleModels))
 	mux.HandleFunc("GET /healthz", svc.handleHealthz)
 	return mux
@@ -99,9 +109,12 @@ func (svc *Service) handleModels(w http.ResponseWriter, r *http.Request) {
 		Created int64  `json:"created"`
 		OwnedBy string `json:"owned_by"`
 	}
-	data := make([]modelObj, 0, len(Models))
+	data := make([]modelObj, 0, len(Models)+len(VideoModels))
 	for _, m := range Models {
 		data = append(data, modelObj{ID: m.Name, Object: "model", Created: 1797879191, OwnedBy: "seko"})
+	}
+	for _, m := range VideoModels {
+		data = append(data, modelObj{ID: m.Name, Object: "model", Created: 1797880800, OwnedBy: "seko"})
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": data})
@@ -116,7 +129,7 @@ func (svc *Service) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"status":   "ok",
 		"version":  serviceVersion,
-		"models":   []string{Models[0].Name},
+		"models":   videoModelNames(),
 		"accounts": accts,
 	})
 }
@@ -295,7 +308,7 @@ func (svc *Service) handleImagesGenerations(w http.ResponseWriter, r *http.Reque
 	log.Printf("gen submitted model=%s size=%s ratio=%s/%s n=%d bg=%d account=%s node=%s",
 		model.Name, req.Size, plan.Ratio.Name, plan.Res.Name, count, bgType, acc.Name, nodeID)
 
-	detail, err := svc.pollNode(ctx, acc, nodeID)
+	detail, err := svc.pollNode(ctx, acc, nodeID, count)
 	if err != nil {
 		writeAPIError(w, svc.mapUpstreamErr(err, "poll generation"))
 		return
@@ -416,16 +429,48 @@ func (svc *Service) canvasFor(ctx context.Context, acc *Account) (string, error)
 	return ids[0], nil
 }
 
-// pollNode 轮询节点 detail 直到终态；超时返回 context.DeadlineExceeded 包装错误。
-func (svc *Service) pollNode(ctx context.Context, acc *Account, nodeID string) (*NodeDetail, error) {
+// detailTerminal 判定一次生成是否到达终态。
+//
+// 实测（2026-12-22）：count=2/4 时节点级 genStatus 会先翻成 GENERATING_COMPLETED，
+// 但 detail.generations[] 里其余图片仍在生成（completedGenCount 只到 1）——
+// 只盯 node.genStatus 会提前返回 1 张。因此必须等 generations 全部终态、且张数达到请求的 count。
+func detailTerminal(d *NodeDetail, want int) bool {
+	if genFailed(d.Node.GenStatus) {
+		return true
+	}
+	if want < 1 {
+		want = 1
+	}
+	gens := d.Generations
+	if len(gens) == 0 {
+		return genCompleted(d.Node.GenStatus) && d.Node.GenFileURL != ""
+	}
+	terminal := 0
+	for _, g := range gens {
+		if genCompleted(g.GenStatus) && g.GenFileURL != "" {
+			terminal++
+		} else if genFailed(g.GenStatus) {
+			terminal++
+		}
+	}
+	if terminal < len(gens) {
+		return false
+	}
+	if len(gens) >= want {
+		return true
+	}
+	return genCompleted(d.Node.GenStatus)
+}
+
+// pollNode 轮询节点 detail 直到终态（全部子生成完成/失败）；超时返回 context.DeadlineExceeded 包装错误。
+func (svc *Service) pollNode(ctx context.Context, acc *Account, nodeID string, want int) (*NodeDetail, error) {
 	deadline := time.Now().Add(svc.cfg.GenerationTimeout())
 	var lastErr error
 	for {
 		d, err := svc.sk.NodeDetail(ctx, acc, nodeID)
 		if err == nil {
 			lastErr = nil
-			st := d.Node.GenStatus
-			if genCompleted(st) || genFailed(st) {
+			if detailTerminal(d, want) {
 				return d, nil
 			}
 		} else {

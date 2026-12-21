@@ -257,26 +257,35 @@ func (s *Seko) GenImage(ctx context.Context, acc *Account, req GenImageReq) (*Ge
 	return &out, nil
 }
 
-// GenItem 是 detail.generations[] 的一条（一次生成里的一张图）。
+// GenItem 是 detail.generations[] 的一条（一次生成里的一张图 / 一条视频）。
 type GenItem struct {
-	ID             string  `json:"id"`
-	NodeID         string  `json:"nodeId"`
-	GenStatus      string  `json:"genStatus"`
-	GenFileURL     string  `json:"genFileUrl"`
-	ResolutionType int     `json:"resolutionType"`
-	VisionRatioID  int     `json:"visionRatioId"`
-	DeductPoints   float64 `json:"deductPoints"`
-	GenModel       string  `json:"genModel"`
-	Prompt         string  `json:"prompt"`
+	ID                    string  `json:"id"`
+	NodeID                string  `json:"nodeId"`
+	GenType               string  `json:"genType"`
+	GenStatus             string  `json:"genStatus"`
+	GenFileURL            string  `json:"genFileUrl"`
+	GenAudioFileURL       string  `json:"genAudioFileUrl"`
+	ResolutionType        int     `json:"resolutionType"`
+	VisionRatioID         int     `json:"visionRatioId"`
+	DeductPoints          float64 `json:"deductPoints"`
+	GenModel              string  `json:"genModel"`
+	Prompt                string  `json:"prompt"`
+	Duration              float64 `json:"duration"`
+	SelectedVideoDuration float64 `json:"selectedVideoDuration"`
 }
 
 type NodeDetail struct {
 	Node struct {
-		ID                string `json:"id"`
-		GenStatus         string `json:"genStatus"`
-		GenID             string `json:"genId"`
-		GenFileURL        string `json:"genFileUrl"`
-		CompletedGenCount int    `json:"completedGenCount"`
+		ID                string  `json:"id"`
+		NodeType          string  `json:"nodeType"`
+		GenType           string  `json:"genType"`
+		GenStatus         string  `json:"genStatus"`
+		GenID             string  `json:"genId"`
+		GenFileURL        string  `json:"genFileUrl"`
+		GenAudioFileURL   string  `json:"genAudioFileUrl"`
+		GenFileURLThumb   string  `json:"genFileUrlThumbnail"`
+		Duration          float64 `json:"duration"`
+		CompletedGenCount int     `json:"completedGenCount"`
 	} `json:"node"`
 	Generations []GenItem `json:"generations"`
 }
@@ -300,5 +309,61 @@ func genCompleted(st string) bool { return st == "GENERATING_COMPLETED" }
 
 func genFailed(st string) bool {
 	u := strings.ToUpper(st)
-	return strings.Contains(u, "FAIL") || strings.Contains(u, "ERROR") || strings.Contains(u, "CANCEL") || strings.Contains(u, "REJECT")
+	// 实测（2026-12-22）：NB3 透明背景任务在约 5 分钟后被上游标为 TIMEOUT（积分照扣），
+	// 必须当终态处理，否则会一直轮询到服务端超时。
+	return u == "TIMEOUT" || strings.Contains(u, "FAIL") || strings.Contains(u, "ERROR") || strings.Contains(u, "CANCEL") || strings.Contains(u, "REJECT")
+}
+
+// ---- 视频生成（全能参考 / multi-ref-video） ----
+//
+// 实测链路（2026-12-22，CDP 抓包 + 还原）：
+//   POST /seko-api/seko-canvas/v1/canvas-node/multi-ref-video
+//        body(加密): {referenceNodes:[{name,nodeId,audioEnabled}], resolutionType, selectedVideoDuration,
+//                     videoModel, videoPrompt, processedPrompt, visionRatioId, canvasId}
+//        resp: {nodeId, nodeGenId, nodeGenIds}
+//   GET  /seko-api/seko-canvas/v1/canvas-node/{nodeId}/detail
+//        node.genStatus: GENERATING → GENERATING_COMPLETED | TIMEOUT
+//        node.genFileUrl（mp4）+ node.genAudioFileUrl（mp3）+ node.duration
+//
+// videoModel 取 settings.resolutionVideoModels 的 code（例：Seko-2-0-r2v = SekoVideo 2.0 全能参考）。
+
+type VideoRefNode struct {
+	Name         string `json:"name"`
+	NodeID       string `json:"nodeId"`
+	AudioEnabled bool   `json:"audioEnabled"`
+}
+
+type GenVideoReq struct {
+	ReferenceNodes        []VideoRefNode `json:"referenceNodes"`
+	ResolutionType        int            `json:"resolutionType"`
+	SelectedVideoDuration float64        `json:"selectedVideoDuration"`
+	VideoModel            string         `json:"videoModel"`
+	VideoPrompt           string         `json:"videoPrompt"`
+	ProcessedPrompt       string         `json:"processedPrompt"`
+	VisionRatioID         int            `json:"visionRatioId"`
+	CanvasID              string         `json:"canvasId"`
+}
+
+type GenVideoResp struct {
+	NodeID    string `json:"nodeId"`
+	NodeGenID string `json:"nodeGenId"`
+}
+
+// GenVideo 提交一次视频生成（异步），返回节点 id；结果需轮询 NodeDetail。
+func (s *Seko) GenVideo(ctx context.Context, acc *Account, req GenVideoReq) (*GenVideoResp, error) {
+	if req.ReferenceNodes == nil {
+		req.ReferenceNodes = []VideoRefNode{}
+	}
+	data, err := s.do(ctx, acc, http.MethodPost, "/seko-api/seko-canvas/v1/canvas-node/multi-ref-video", req)
+	if err != nil {
+		return nil, err
+	}
+	var out GenVideoResp
+	if err := json.Unmarshal(data, &out); err != nil {
+		return nil, err
+	}
+	if out.NodeID == "" {
+		return nil, &UpstreamError{HTTPStatus: 200, Msg: "multi-ref-video returned no nodeId"}
+	}
+	return &out, nil
 }

@@ -1,0 +1,19 @@
+{
+  "listen": "127.0.0.1:8790",
+  "api_keys": [
+    "sk-change-me"
+  ],
+  "default_model": "seko-nb3",
+  "accounts": [
+    {
+      "name": "main",
+      "token": "REPLACE_WITH_Bearer_token",
+      "user_id": "REPLACE",
+      "clientid": "REPLACE",
+      "canvas_id": ""
+    }
+  ],
+  "poll_interval_ms": 1500,
+  "generation_timeout_s": 120,
+  "max_concurrent_per_account": 4
+}

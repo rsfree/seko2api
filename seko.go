@@ -1,0 +1,304 @@
+package main
+
+// seko.go — Seko 上游客户端：加密请求、解密响应、NB3 生图（提交 → 轮询 → 结果）。
+//
+// 实测链路（2026-12-22，猎取 + 纯 HTTP 复现）：
+//   GET  /guodong-api/guodong-point-fusion/v1/points/view/current   → data.total 积分余额
+//   GET  /guodong-api/guodong-point-fusion/v1/points/view/check?amount=N → data=true/false
+//   GET  /seko-api/seko-canvas/v1/canvas?pageNum=1&pageSize=20        → data.rows[].id（画布列表）
+//   POST /seko-api/seko-canvas/v1/canvas-node/gen-image               → data.nodeId / nodeGenId
+//   GET  /seko-api/seko-canvas/v1/canvas-node/{nodeId}/detail         → data.node.genStatus + data.generations[]
+//
+// 鉴权头：authorization: Bearer <localStorage $_Seko_AI_Token>
+//         x-user-id: <$_Seko_AI_User_Id>；clientid: <登录会话的 clientid>；timestamp: <毫秒>
+// 带 body 的请求一律走 WasmCrypto.Encrypt；所有响应都带 encrypt-key 响应头，走 WasmCrypto.Decrypt。
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+)
+
+const sekoBase = "https://seko.sensetime.com"
+
+const browserUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
+
+// Account 是一个 Seko 网页登录态。
+type Account struct {
+	Name     string `json:"name"`
+	Token    string `json:"token"`     // Bearer token（localStorage: $_Seko_AI_Token）
+	UserID   string `json:"user_id"`   // localStorage: $_Seko_AI_User_Id
+	ClientID string `json:"clientid"`  // 登录会话的 clientid 头
+	CanvasID string `json:"canvas_id"` // 留空则自动选择一个已有画布（不会新建）
+}
+
+// UpstreamError 是上游业务错误（{code,msg} 非 200）或 HTTP 错误。
+type UpstreamError struct {
+	HTTPStatus int
+	BizCode    int
+	Msg        string
+}
+
+func (e *UpstreamError) Error() string {
+	return fmt.Sprintf("upstream(status=%d code=%d): %s", e.HTTPStatus, e.BizCode, e.Msg)
+}
+
+type envelope struct {
+	Code int             `json:"code"`
+	Msg  string          `json:"msg"`
+	Data json.RawMessage `json:"data"`
+}
+
+// Seko 是无状态的 HTTP 客户端；wasm 实例由全局共享（内部已加锁）。
+type Seko struct {
+	Base string
+	HTTP *http.Client
+	WC   *WasmCrypto
+}
+
+func NewSeko(wc *WasmCrypto) *Seko {
+	return &Seko{
+		Base: sekoBase,
+		HTTP: &http.Client{Timeout: 30 * time.Second},
+		WC:   wc,
+	}
+}
+
+func (s *Seko) headers(acc *Account, encryptKey string) http.Header {
+	h := http.Header{}
+	h.Set("Authorization", "Bearer "+acc.Token)
+	h.Set("x-user-id", acc.UserID)
+	h.Set("clientid", acc.ClientID)
+	h.Set("timestamp", fmt.Sprintf("%d", time.Now().UnixMilli()))
+	h.Set("accept", "application/json")
+	h.Set("accept-language", "zh")
+	h.Set("user-agent", browserUA)
+	h.Set("referer", "https://seko.sensetime.com/infinite-canvas")
+	if encryptKey != "" {
+		h.Set("encrypt-key", encryptKey)
+		h.Set("content-type", "application/json")
+	}
+	return h
+}
+
+// doRaw 发一次请求并返回解密后的响应字节。payload 非 nil 时加密为请求体。
+func (s *Seko) doRaw(ctx context.Context, acc *Account, method, path string, payload any) ([]byte, error) {
+	var body io.Reader
+	encKey := ""
+	if payload != nil {
+		b, err := json.Marshal(payload)
+		if err != nil {
+			return nil, err
+		}
+		eb, ek, err := s.WC.Encrypt(string(b))
+		if err != nil {
+			return nil, fmt.Errorf("encrypt request: %w", err)
+		}
+		encKey = ek
+		body = bytes.NewReader([]byte(eb))
+	}
+	req, err := http.NewRequestWithContext(ctx, method, s.Base+path, body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header = s.headers(acc, encKey)
+
+	resp, err := s.HTTP.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("upstream request: %w", err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return nil, fmt.Errorf("read upstream response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, &UpstreamError{HTTPStatus: resp.StatusCode, Msg: "http status " + http.StatusText(resp.StatusCode)}
+	}
+	if ek := resp.Header.Get("encrypt-key"); ek != "" && len(raw) > 0 {
+		pt, err := s.WC.Decrypt(string(raw), ek)
+		if err != nil {
+			return nil, fmt.Errorf("decrypt upstream response: %w", err)
+		}
+		return []byte(pt), nil
+	}
+	return raw, nil
+}
+
+// do 调用一个返回 {code,msg,data} 信封的接口，code!=200 时返回 UpstreamError。
+func (s *Seko) do(ctx context.Context, acc *Account, method, path string, payload any) (json.RawMessage, error) {
+	raw, err := s.doRaw(ctx, acc, method, path, payload)
+	if err != nil {
+		return nil, err
+	}
+	var env envelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return nil, &UpstreamError{HTTPStatus: 200, Msg: "unexpected upstream payload"}
+	}
+	if env.Code != 200 {
+		return nil, &UpstreamError{HTTPStatus: 200, BizCode: env.Code, Msg: env.Msg}
+	}
+	return env.Data, nil
+}
+
+// ---- 积分 ----
+
+type PointsInfo struct {
+	Total     float64 `json:"total"`
+	UsedTotal float64 `json:"usedTotal"`
+}
+
+func (s *Seko) Points(ctx context.Context, acc *Account) (*PointsInfo, error) {
+	data, err := s.do(ctx, acc, http.MethodGet, "/guodong-api/guodong-point-fusion/v1/points/view/current", nil)
+	if err != nil {
+		return nil, err
+	}
+	var p PointsInfo
+	if err := json.Unmarshal(data, &p); err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+
+// CheckPoints 询问上游「积分是否够扣 amount」。不回显余额数字之外的任何信息。
+func (s *Seko) CheckPoints(ctx context.Context, acc *Account, amount int) (bool, error) {
+	data, err := s.do(ctx, acc, http.MethodGet, fmt.Sprintf("/guodong-api/guodong-point-fusion/v1/points/view/check?amount=%d", amount), nil)
+	if err != nil {
+		return false, err
+	}
+	var ok bool
+	if err := json.Unmarshal(data, &ok); err != nil {
+		return false, err
+	}
+	return ok, nil
+}
+
+// ---- 画布 ----
+
+type canvasRow struct {
+	ID          string `json:"id"`
+	CanvasTitle string `json:"canvasTitle"`
+}
+
+// ListCanvases 返回该账号的画布 id 列表（按站点默认排序，最新在前）。
+//
+// 注意：这个接口不走 {code,msg,data} 信封，而是直接回 {"total":N,"rows":[...]}（实测 2026-12-22）。
+// 为兼容两种形状，这里先按分页对象解析，失败再退回信封解析。
+func (s *Seko) ListCanvases(ctx context.Context, acc *Account) ([]string, error) {
+	raw, err := s.doRaw(ctx, acc, http.MethodGet, "/seko-api/seko-canvas/v1/canvas?pageNum=1&pageSize=20", nil)
+	if err != nil {
+		return nil, err
+	}
+	type page struct {
+		Rows []canvasRow `json:"rows"`
+	}
+	var p page
+	if err := json.Unmarshal(raw, &p); err != nil || len(p.Rows) == 0 {
+		var env envelope
+		if err2 := json.Unmarshal(raw, &env); err2 == nil && env.Code == 200 && len(env.Data) > 0 {
+			var p2 page
+			if err3 := json.Unmarshal(env.Data, &p2); err3 == nil {
+				p = p2
+			}
+		}
+		if len(p.Rows) == 0 {
+			return nil, fmt.Errorf("canvas list: unexpected payload")
+		}
+	}
+	out := make([]string, 0, len(p.Rows))
+	for _, r := range p.Rows {
+		if r.ID != "" {
+			out = append(out, r.ID)
+		}
+	}
+	return out, nil
+}
+
+// ---- 生图 ----
+
+// GenImageReq 是 POST /seko-api/seko-canvas/v1/canvas-node/gen-image 的请求体。
+// 字段名与前端逐字一致（已用纯 HTTP 复现验证）。
+type GenImageReq struct {
+	Prompt         string   `json:"prompt"`
+	CanvasID       string   `json:"canvasId"`
+	VisionRatioID  int      `json:"visionRatioId"`
+	ImageModel     string   `json:"imageModel"`
+	RefNodeIDs     []string `json:"refNodeIds"`
+	ResolutionType int      `json:"resolutionType"`
+	Count          int      `json:"count"`
+	BackgroundType *int     `json:"backgroundType,omitempty"`
+}
+
+type GenImageResp struct {
+	NodeID     string   `json:"nodeId"`
+	NodeGenID  string   `json:"nodeGenId"`
+	NodeGenIDs []string `json:"nodeGenIds"`
+}
+
+// GenImage 提交一次生图，返回节点 id（服务端异步生成，需轮询 detail）。
+func (s *Seko) GenImage(ctx context.Context, acc *Account, req GenImageReq) (*GenImageResp, error) {
+	data, err := s.do(ctx, acc, http.MethodPost, "/seko-api/seko-canvas/v1/canvas-node/gen-image", req)
+	if err != nil {
+		return nil, err
+	}
+	var out GenImageResp
+	if err := json.Unmarshal(data, &out); err != nil {
+		return nil, err
+	}
+	if out.NodeID == "" {
+		return nil, &UpstreamError{HTTPStatus: 200, Msg: "gen-image returned no nodeId"}
+	}
+	return &out, nil
+}
+
+// GenItem 是 detail.generations[] 的一条（一次生成里的一张图）。
+type GenItem struct {
+	ID             string  `json:"id"`
+	NodeID         string  `json:"nodeId"`
+	GenStatus      string  `json:"genStatus"`
+	GenFileURL     string  `json:"genFileUrl"`
+	ResolutionType int     `json:"resolutionType"`
+	VisionRatioID  int     `json:"visionRatioId"`
+	DeductPoints   float64 `json:"deductPoints"`
+	GenModel       string  `json:"genModel"`
+	Prompt         string  `json:"prompt"`
+}
+
+type NodeDetail struct {
+	Node struct {
+		ID                string `json:"id"`
+		GenStatus         string `json:"genStatus"`
+		GenID             string `json:"genId"`
+		GenFileURL        string `json:"genFileUrl"`
+		CompletedGenCount int    `json:"completedGenCount"`
+	} `json:"node"`
+	Generations []GenItem `json:"generations"`
+}
+
+// NodeDetail 读取节点状态与该节点名下的全部生成结果。
+func (s *Seko) NodeDetail(ctx context.Context, acc *Account, nodeID string) (*NodeDetail, error) {
+	data, err := s.do(ctx, acc, http.MethodGet, "/seko-api/seko-canvas/v1/canvas-node/"+url.PathEscape(nodeID)+"/detail", nil)
+	if err != nil {
+		return nil, err
+	}
+	var d NodeDetail
+	if err := json.Unmarshal(data, &d); err != nil {
+		return nil, err
+	}
+	return &d, nil
+}
+
+// GenStatus 判定辅助。
+
+func genCompleted(st string) bool { return st == "GENERATING_COMPLETED" }
+
+func genFailed(st string) bool {
+	u := strings.ToUpper(st)
+	return strings.Contains(u, "FAIL") || strings.Contains(u, "ERROR") || strings.Contains(u, "CANCEL") || strings.Contains(u, "REJECT")
+}

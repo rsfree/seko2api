@@ -1,0 +1,7 @@
+config.json
+data/
+*.log
+/seko2api
+.DS_Store
+.idea/
+.vscode/

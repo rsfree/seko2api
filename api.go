@@ -1,0 +1,583 @@
+package main
+
+// api.go — 对外 HTTP 接口。
+//
+//	POST /v1/images/generations   OpenAI Images 风格（JSON；文生图；n=1/2/4；size 见 models.go ParseSize）
+//	GET  /v1/models               OpenAI 风格模型列表
+//	GET  /healthz                 轻量健康检查（不碰上游）
+//
+// 错误一律 {"error":{"code":"<方舟码>","message":"..."}}；不回显上游地址/上游原始报文。
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unicode/utf8"
+)
+
+const serviceVersion = "v0.1.0"
+
+type Service struct {
+	cfg      *Config
+	sk       *Seko
+	dl       *http.Client
+	rr       atomic.Uint64
+	acctSem  []chan struct{}
+	canvasMu sync.Mutex
+	canvasID map[string]string
+}
+
+func NewService(cfg *Config, sk *Seko) *Service {
+	svc := &Service{
+		cfg:      cfg,
+		sk:       sk,
+		dl:       &http.Client{Timeout: 60 * time.Second},
+		acctSem:  make([]chan struct{}, len(cfg.Accounts)),
+		canvasID: map[string]string{},
+	}
+	for i := range svc.acctSem {
+		svc.acctSem[i] = make(chan struct{}, cfg.MaxConcurrentPerAccount)
+	}
+	return svc
+}
+
+func (svc *Service) Routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/images/generations", svc.auth(svc.handleImagesGenerations))
+	mux.HandleFunc("GET /v1/models", svc.auth(svc.handleModels))
+	mux.HandleFunc("GET /healthz", svc.handleHealthz)
+	return mux
+}
+
+// ---- 鉴权 ----
+
+func (svc *Service) authorized(r *http.Request) bool {
+	h := r.Header.Get("Authorization")
+	const p = "bearer "
+	if len(h) <= len(p) || !strings.EqualFold(h[:len(p)], p) {
+		return false
+	}
+	key := strings.TrimSpace(h[len(p):])
+	if key == "" {
+		return false
+	}
+	for _, k := range svc.cfg.APIKeys {
+		if subtle.ConstantTimeCompare([]byte(k), []byte(key)) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+func (svc *Service) auth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !svc.authorized(r) {
+			writeAPIError(w, &apiError{Status: http.StatusUnauthorized, Code: codeAuth, Message: "invalid or missing API key"})
+			return
+		}
+		next(w, r)
+	}
+}
+
+// ---- /v1/models & /healthz ----
+
+func (svc *Service) handleModels(w http.ResponseWriter, r *http.Request) {
+	type modelObj struct {
+		ID      string `json:"id"`
+		Object  string `json:"object"`
+		Created int64  `json:"created"`
+		OwnedBy string `json:"owned_by"`
+	}
+	data := make([]modelObj, 0, len(Models))
+	for _, m := range Models {
+		data = append(data, modelObj{ID: m.Name, Object: "model", Created: 1797879191, OwnedBy: "seko"})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": data})
+}
+
+func (svc *Service) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	accts := make([]map[string]any, 0, len(svc.cfg.Accounts))
+	for _, a := range svc.cfg.Accounts {
+		accts = append(accts, map[string]any{"name": a.Name, "canvas_configured": a.CanvasID != ""})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"status":   "ok",
+		"version":  serviceVersion,
+		"models":   []string{Models[0].Name},
+		"accounts": accts,
+	})
+}
+
+// ---- /v1/images/generations ----
+
+type imageGenRequest struct {
+	Model          string          `json:"model"`
+	Prompt         string          `json:"prompt"`
+	N              int             `json:"n"`
+	Size           string          `json:"size"`
+	ResponseFormat string          `json:"response_format"`
+	Image          json.RawMessage `json:"image"`
+	Mask           json.RawMessage `json:"mask"`
+	Watermark      *bool           `json:"watermark"`
+	// vendor extras（非 OpenAI 字段，显式给了才生效）
+	AspectRatio string `json:"aspect_ratio"`
+	Ratio       string `json:"ratio"`
+	Resolution  string `json:"resolution"`
+	Background  string `json:"background"`
+	// 本服务不支持、给了就 400 的字段
+	SequentialImageGeneration json.RawMessage `json:"sequential_image_generation"`
+}
+
+type imageDatum struct {
+	URL     string `json:"url,omitempty"`
+	B64JSON string `json:"b64_json,omitempty"`
+}
+
+type imageUsage struct {
+	GeneratedImages int     `json:"generated_images"`
+	Points          float64 `json:"points"`
+}
+
+type imageGenResponse struct {
+	Created       int64        `json:"created"`
+	Data          []imageDatum `json:"data"`
+	Model         string       `json:"model"`
+	Usage         imageUsage   `json:"usage"`
+	Size          string       `json:"size,omitempty"`
+	SizeRequested string       `json:"size_requested,omitempty"`
+	SizeApplied   string       `json:"size_applied,omitempty"`
+}
+
+func rawEmpty(raw json.RawMessage) bool {
+	s := strings.TrimSpace(string(raw))
+	return s == "" || s == "null" || s == "[]" || s == `""`
+}
+
+func (svc *Service) handleImagesGenerations(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	var req imageGenRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeAPIError(w, errInvalid("request body must be a JSON object"))
+		return
+	}
+
+	modelName := strings.TrimSpace(req.Model)
+	if modelName == "" {
+		modelName = svc.cfg.DefaultModel
+	}
+	model := FindModel(modelName)
+	if model == nil {
+		writeAPIError(w, &apiError{Status: http.StatusNotFound, Code: codeNotFound,
+			Message: fmt.Sprintf("model %q is not available; supported: %s", modelName, modelListString())})
+		return
+	}
+
+	// 不支持的能力：显式 400，不静默丢。
+	if !rawEmpty(req.Image) || !rawEmpty(req.Mask) {
+		writeAPIError(w, errInvalid("image editing (image / mask) is not supported yet: this model channel is text-to-image only"))
+		return
+	}
+	if !rawEmpty(req.SequentialImageGeneration) {
+		writeAPIError(w, errInvalid("sequential_image_generation is not supported by %s", model.Name))
+		return
+	}
+	if req.Watermark != nil && *req.Watermark {
+		writeAPIError(w, errInvalid("watermark=true is not supported by %s (outputs carry no watermark)", model.Name))
+		return
+	}
+
+	prompt := strings.TrimSpace(req.Prompt)
+	if prompt == "" {
+		writeAPIError(w, errInvalid("prompt is required"))
+		return
+	}
+	if n := utf8.RuneCountInString(prompt); n < model.PromptMin {
+		writeAPIError(w, errInvalid("prompt is too short (min %d characters)", model.PromptMin))
+		return
+	} else if model.PromptMax > 0 && n > model.PromptMax {
+		writeAPIError(w, errInvalid("prompt is too long (max %d characters)", model.PromptMax))
+		return
+	}
+
+	// size：size 主体 + 显式 ratio/resolution 覆盖（后者优先，解析器按 token 顺序覆盖）。
+	merged := req.Size
+	for _, extra := range []string{req.AspectRatio, req.Ratio, req.Resolution} {
+		if e := strings.TrimSpace(extra); e != "" {
+			if merged != "" {
+				merged += "|"
+			}
+			merged += e
+		}
+	}
+	plan, err := ParseSize(merged, model)
+	if err != nil {
+		writeAPIError(w, errInvalid("%s", err.Error()))
+		return
+	}
+
+	count, err := CheckCount(req.N, model)
+	if err != nil {
+		writeAPIError(w, errInvalid("%s", err.Error()))
+		return
+	}
+
+	bgType, err := ParseBackground(req.Background)
+	if err != nil {
+		writeAPIError(w, errInvalid("%s", err.Error()))
+		return
+	}
+
+	respFormat := strings.ToLower(strings.TrimSpace(req.ResponseFormat))
+	if respFormat != "b64_json" {
+		respFormat = "url" // 缺省/非法值统一按 url
+	}
+
+	// 账号与并发闸
+	acc, sem := svc.pickAccount()
+	ctx := r.Context()
+	select {
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
+	case <-ctx.Done():
+		writeAPIError(w, &apiError{Status: http.StatusRequestTimeout, Code: codeTimeout, Message: "request canceled while waiting for a free account slot"})
+		return
+	}
+
+	canvasID, err := svc.canvasFor(ctx, acc)
+	if err != nil {
+		log.Printf("canvas lookup failed account=%s err=%v", acc.Name, err)
+		writeAPIError(w, &apiError{Status: http.StatusBadGateway, Code: codeInternal, Message: "upstream account has no usable canvas"})
+		return
+	}
+
+	cost := model.PointsFor(plan.Res.Type) * count
+	if ok, err := svc.sk.CheckPoints(ctx, acc, cost); err == nil && !ok {
+		w.Header().Set("Retry-After", "60")
+		writeAPIError(w, &apiError{Status: http.StatusTooManyRequests, Code: codeRateLimit, Message: "upstream account has insufficient points"})
+		return
+	} else if err != nil {
+		log.Printf("points check failed account=%s err=%v (continuing)", acc.Name, err)
+	}
+
+	genReq := GenImageReq{
+		Prompt:         prompt,
+		CanvasID:       canvasID,
+		VisionRatioID:  plan.Ratio.ID,
+		ImageModel:     model.Upstream,
+		RefNodeIDs:     []string{},
+		ResolutionType: plan.Res.Type,
+		Count:          count,
+	}
+	if bgType != 0 {
+		genReq.BackgroundType = &bgType
+	}
+
+	sub, err := svc.sk.GenImage(ctx, acc, genReq)
+	if err != nil {
+		writeAPIError(w, svc.mapUpstreamErr(err, "submit generation"))
+		return
+	}
+	nodeID := sub.NodeID
+	log.Printf("gen submitted model=%s size=%s ratio=%s/%s n=%d bg=%d account=%s node=%s",
+		model.Name, req.Size, plan.Ratio.Name, plan.Res.Name, count, bgType, acc.Name, nodeID)
+
+	detail, err := svc.pollNode(ctx, acc, nodeID)
+	if err != nil {
+		writeAPIError(w, svc.mapUpstreamErr(err, "poll generation"))
+		return
+	}
+	if genFailed(detail.Node.GenStatus) {
+		writeAPIError(w, &apiError{Status: http.StatusBadGateway, Code: codeInternal,
+			Message: fmt.Sprintf("upstream generation failed (status=%s)", detail.Node.GenStatus)})
+		return
+	}
+
+	var gens []GenItem
+	for _, g := range detail.Generations {
+		if g.GenFileURL != "" && (g.GenStatus == "" || genCompleted(g.GenStatus)) {
+			gens = append(gens, g)
+		}
+	}
+	if len(gens) == 0 && detail.Node.GenFileURL != "" {
+		gens = append(gens, GenItem{GenFileURL: detail.Node.GenFileURL, DeductPoints: float64(cost)})
+	}
+	if len(gens) == 0 {
+		writeAPIError(w, &apiError{Status: http.StatusBadGateway, Code: codeInternal, Message: "upstream returned no image (empty result)"})
+		return
+	}
+
+	// 组装产物
+	data := make([]imageDatum, 0, len(gens))
+	var firstBytes []byte
+	for i, g := range gens {
+		if respFormat == "b64_json" {
+			b, err := svc.download(ctx, g.GenFileURL)
+			if err != nil {
+				log.Printf("download failed node=%s idx=%d err=%v", nodeID, i, err)
+				writeAPIError(w, &apiError{Status: http.StatusBadGateway, Code: codeInternal, Message: "failed to fetch generated image bytes"})
+				return
+			}
+			if i == 0 {
+				firstBytes = b
+			}
+			data = append(data, imageDatum{B64JSON: base64.StdEncoding.EncodeToString(b)})
+		} else {
+			data = append(data, imageDatum{URL: g.GenFileURL})
+		}
+	}
+
+	// 产物事实：实际像素（决定 size / size_applied）
+	var points float64
+	for _, g := range gens {
+		points += g.DeductPoints
+	}
+	if points == 0 {
+		points = float64(cost)
+	}
+	resp := imageGenResponse{
+		Created: time.Now().Unix(),
+		Data:    data,
+		Model:   modelName, // 回显客户端原名（含别名）
+		Usage:   imageUsage{GeneratedImages: len(data), Points: points},
+	}
+	var dimsW, dimsH int
+	if firstBytes != nil {
+		dimsW, dimsH, _ = imageDims(firstBytes)
+	} else {
+		if w, h, ok := svc.probeDims(ctx, gens[0].GenFileURL); ok {
+			dimsW, dimsH = w, h
+		}
+	}
+	if dimsW > 0 && dimsH > 0 {
+		resp.Size = fmt.Sprintf("%dx%d", dimsW, dimsH)
+		resp.SizeRequested = strings.TrimSpace(req.Size)
+		applied := plan.Applied
+		if plan.Pixels && plan.WantW == dimsW && plan.WantH == dimsH {
+			applied = "exact"
+		}
+		if applied == "" {
+			applied = "ratio_only"
+		}
+		resp.SizeApplied = applied
+	}
+
+	log.Printf("gen done model=%s requested=%q n=%d node=%s elapsed=%s points=%.0f size=%s",
+		model.Name, req.Size, len(data), nodeID, time.Since(start).Round(time.Millisecond), points, resp.Size)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func modelListString() string {
+	names := make([]string, 0, len(Models))
+	for _, m := range Models {
+		names = append(names, m.Name)
+	}
+	return strings.Join(names, ", ")
+}
+
+// pickAccount 轮询选号，返回账号与其并发闸。
+func (svc *Service) pickAccount() (*Account, chan struct{}) {
+	idx := int((svc.rr.Add(1) - 1) % uint64(len(svc.cfg.Accounts)))
+	return &svc.cfg.Accounts[idx], svc.acctSem[idx]
+}
+
+// canvasFor 取账号的画布 id：优先配置；否则拉一次画布列表取第一条并缓存。
+func (svc *Service) canvasFor(ctx context.Context, acc *Account) (string, error) {
+	if acc.CanvasID != "" {
+		return acc.CanvasID, nil
+	}
+	svc.canvasMu.Lock()
+	defer svc.canvasMu.Unlock()
+	if id, ok := svc.canvasID[acc.Name]; ok {
+		return id, nil
+	}
+	ids, err := svc.sk.ListCanvases(ctx, acc)
+	if err != nil {
+		return "", err
+	}
+	if len(ids) == 0 {
+		return "", fmt.Errorf("no canvas found")
+	}
+	svc.canvasID[acc.Name] = ids[0]
+	return ids[0], nil
+}
+
+// pollNode 轮询节点 detail 直到终态；超时返回 context.DeadlineExceeded 包装错误。
+func (svc *Service) pollNode(ctx context.Context, acc *Account, nodeID string) (*NodeDetail, error) {
+	deadline := time.Now().Add(svc.cfg.GenerationTimeout())
+	var lastErr error
+	for {
+		d, err := svc.sk.NodeDetail(ctx, acc, nodeID)
+		if err == nil {
+			lastErr = nil
+			st := d.Node.GenStatus
+			if genCompleted(st) || genFailed(st) {
+				return d, nil
+			}
+		} else {
+			lastErr = err
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+		}
+		remain := time.Until(deadline)
+		if remain <= 0 {
+			if lastErr != nil {
+				return nil, fmt.Errorf("poll timeout (last error: %v)", lastErr)
+			}
+			return nil, context.DeadlineExceeded
+		}
+		wait := svc.cfg.PollInterval()
+		if wait > remain {
+			wait = remain
+		}
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return nil, ctx.Err()
+		case <-t.C:
+		}
+	}
+}
+
+// mapUpstreamErr 按「谁的错」翻译上游错误；message 不回显上游原文。
+func (svc *Service) mapUpstreamErr(err error, stage string) *apiError {
+	var ue *UpstreamError
+	if errors.As(err, &ue) {
+		log.Printf("upstream error stage=%s http=%d biz=%d msg=%q", stage, ue.HTTPStatus, ue.BizCode, ue.Msg)
+		switch {
+		case ue.BizCode == 401 || ue.HTTPStatus == 401:
+			return &apiError{Status: http.StatusBadGateway, Code: codeInternal, Message: "upstream account credentials are no longer valid"}
+		case ue.BizCode == 403 || ue.HTTPStatus == 403:
+			return &apiError{Status: http.StatusBadGateway, Code: codeInternal, Message: "upstream account is not permitted for this operation"}
+		case ue.BizCode == 429 || ue.HTTPStatus == 429:
+			return &apiError{Status: http.StatusTooManyRequests, Code: codeRateLimit, Message: "upstream is rate limiting, retry later"}
+		case ue.BizCode == 400 || ue.HTTPStatus == 400 || ue.BizCode == 422:
+			return &apiError{Status: http.StatusBadRequest, Code: codeInvalidParameter, Message: "upstream rejected the request parameters"}
+		case ue.HTTPStatus >= 500:
+			return &apiError{Status: http.StatusBadGateway, Code: codeInternal, Message: "upstream service error"}
+		default:
+			return &apiError{Status: http.StatusBadGateway, Code: codeInternal, Message: "upstream generation failed"}
+		}
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return &apiError{Status: http.StatusGatewayTimeout, Code: codeTimeout, Message: "generation timed out waiting for upstream"}
+	}
+	if errors.Is(err, context.Canceled) {
+		return &apiError{Status: http.StatusRequestTimeout, Code: codeTimeout, Message: "request canceled"}
+	}
+	log.Printf("upstream internal error stage=%s err=%v", stage, err)
+	return &apiError{Status: http.StatusBadGateway, Code: codeInternal, Message: "upstream generation failed"}
+}
+
+// ---- 图片字节读取 ----
+
+// download 拉取上游成片（直链，不带鉴权），上限 32MB。
+func (svc *Service) download(ctx context.Context, u string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("user-agent", browserUA)
+	resp, err := svc.dl.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("status %d", resp.StatusCode)
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	if err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+// probeDims 只读文件头拿宽高（Range 取前 64KiB；服务端忽略 Range 时也只读前 64KiB 就断开）。
+func (svc *Service) probeDims(ctx context.Context, u string) (int, int, bool) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return 0, 0, false
+	}
+	req.Header.Set("user-agent", browserUA)
+	req.Header.Set("Range", "bytes=0-65535")
+	resp, err := svc.dl.Do(req)
+	if err != nil {
+		return 0, 0, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+		return 0, 0, false
+	}
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	return imageDims(b)
+}
+
+// imageDims 从文件头解析宽高（JPEG / PNG / WebP）。
+func imageDims(b []byte) (int, int, bool) {
+	if len(b) < 12 {
+		return 0, 0, false
+	}
+	switch {
+	case b[0] == 0xFF && b[1] == 0xD8:
+		i := 2
+		for i+9 < len(b) {
+			if b[i] != 0xFF {
+				i++
+				continue
+			}
+			m := b[i+1]
+			if m == 0xD8 || m == 0x01 || (m >= 0xD0 && m <= 0xD7) {
+				i += 2
+				continue
+			}
+			if m == 0xD9 || m == 0xDA {
+				break
+			}
+			segLen := int(binary.BigEndian.Uint16(b[i+2 : i+4]))
+			if segLen < 2 {
+				break
+			}
+			if m >= 0xC0 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC {
+				h := int(binary.BigEndian.Uint16(b[i+5 : i+7]))
+				w := int(binary.BigEndian.Uint16(b[i+7 : i+9]))
+				if w > 0 && h > 0 {
+					return w, h, true
+				}
+				return 0, 0, false
+			}
+			i += 2 + segLen
+		}
+	case b[0] == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G' && len(b) >= 24:
+		w := int(binary.BigEndian.Uint32(b[16:20]))
+		h := int(binary.BigEndian.Uint32(b[20:24]))
+		if w > 0 && h > 0 {
+			return w, h, true
+		}
+	case len(b) >= 30 && string(b[0:4]) == "RIFF" && string(b[8:12]) == "WEBP":
+		if string(b[12:16]) == "VP8X" {
+			w := 1 + (int(b[24]) | int(b[25])<<8 | int(b[26])<<16)
+			h := 1 + (int(b[27]) | int(b[28])<<8 | int(b[29])<<16)
+			if w > 0 && h > 0 {
+				return w, h, true
+			}
+		}
+	}
+	return 0, 0, false
+}

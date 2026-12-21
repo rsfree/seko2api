@@ -1,0 +1,115 @@
+package main
+
+// config.go — 配置加载：config.json（0600）+ 环境变量覆盖。
+//
+//	SEKO2API_LISTEN     监听地址，覆盖 listen
+//	SEKO2API_API_KEYS   逗号分隔的 API Key，覆盖 api_keys
+//	SEKO2API_TOKEN      单个账号的 Bearer token（localStorage $_Seko_AI_Token）
+//	SEKO2API_USER_ID    单个账号的 user id
+//	SEKO2API_CLIENTID   单个账号的 clientid
+//	SEKO2API_CANVAS_ID  可选：指定画布 id
+//
+// 环境变量存在的意义：机器上只放 token，不把凭据写进仓库里的配置文件。
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+)
+
+type Config struct {
+	Listen                  string    `json:"listen"`
+	APIKeys                 []string  `json:"api_keys"`
+	DefaultModel            string    `json:"default_model"`
+	Accounts                []Account `json:"accounts"`
+	PollIntervalMS          int       `json:"poll_interval_ms"`
+	GenerationTimeoutS      int       `json:"generation_timeout_s"`
+	MaxConcurrentPerAccount int       `json:"max_concurrent_per_account"`
+}
+
+func (c *Config) applyDefaults() {
+	if c.Listen == "" {
+		c.Listen = "127.0.0.1:8790"
+	}
+	if c.DefaultModel == "" {
+		c.DefaultModel = "seko-nb3"
+	}
+	if c.PollIntervalMS <= 0 {
+		c.PollIntervalMS = 1500
+	}
+	if c.GenerationTimeoutS <= 0 {
+		c.GenerationTimeoutS = 120
+	}
+	if c.MaxConcurrentPerAccount <= 0 {
+		c.MaxConcurrentPerAccount = 4
+	}
+}
+
+func (c *Config) PollInterval() time.Duration {
+	return time.Duration(c.PollIntervalMS) * time.Millisecond
+}
+func (c *Config) GenerationTimeout() time.Duration {
+	return time.Duration(c.GenerationTimeoutS) * time.Second
+}
+
+// LoadConfig 读取配置文件；文件不存在时允许完全靠环境变量启动。
+func LoadConfig(path string) (*Config, error) {
+	cfg := &Config{}
+	if path != "" {
+		if b, err := os.ReadFile(path); err == nil {
+			if err := json.Unmarshal(b, cfg); err != nil {
+				return nil, fmt.Errorf("parse %s: %w", path, err)
+			}
+		} else if !os.IsNotExist(err) {
+			return nil, err
+		}
+	}
+	// env overrides
+	if v := strings.TrimSpace(os.Getenv("SEKO2API_LISTEN")); v != "" {
+		cfg.Listen = v
+	}
+	if v := strings.TrimSpace(os.Getenv("SEKO2API_API_KEYS")); v != "" {
+		cfg.APIKeys = splitNonEmpty(v)
+	}
+	if tok := strings.TrimSpace(os.Getenv("SEKO2API_TOKEN")); tok != "" {
+		cfg.Accounts = append(cfg.Accounts, Account{
+			Name:     "env",
+			Token:    tok,
+			UserID:   strings.TrimSpace(os.Getenv("SEKO2API_USER_ID")),
+			ClientID: strings.TrimSpace(os.Getenv("SEKO2API_CLIENTID")),
+			CanvasID: strings.TrimSpace(os.Getenv("SEKO2API_CANVAS_ID")),
+		})
+	}
+	cfg.applyDefaults()
+	if len(cfg.APIKeys) == 0 {
+		return nil, fmt.Errorf("api_keys is empty: set api_keys in config or SEKO2API_API_KEYS")
+	}
+	if len(cfg.Accounts) == 0 {
+		return nil, fmt.Errorf("no accounts: put accounts[] in config or set SEKO2API_TOKEN / SEKO2API_USER_ID / SEKO2API_CLIENTID")
+	}
+	for i := range cfg.Accounts {
+		a := &cfg.Accounts[i]
+		if a.Name == "" {
+			a.Name = fmt.Sprintf("acct-%d", i+1)
+		}
+		if a.Token == "" || a.UserID == "" || a.ClientID == "" {
+			return nil, fmt.Errorf("account %q: token / user_id / clientid are all required", a.Name)
+		}
+	}
+	if m := FindModel(cfg.DefaultModel); m == nil {
+		return nil, fmt.Errorf("default_model %q is not a known model", cfg.DefaultModel)
+	}
+	return cfg, nil
+}
+
+func splitNonEmpty(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}

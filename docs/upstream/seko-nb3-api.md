@@ -1,0 +1,239 @@
+# Seko 网页端生图接口（NB 3）— 逆向记录
+
+> 站点：`https://seko.sensetime.com`（商汤 Seko，无限画布 `/infinite-canvas`）
+> 取证时间：2026-12-22，方法：已登录 Chrome（CDP 抓包）+ 官方 wasm 解密 + 纯 HTTP 复现
+> 本文档只记录**接口事实**；产品契约见根目录 README。
+
+---
+
+## 1. 结论速览
+
+| 项 | 值 |
+|---|---|
+| 鉴权 | `Authorization: Bearer <token>` + `x-user-id` + `clientid` + `timestamp`（毫秒） |
+| token 来源 | `localStorage["$_Seko_AI_Token"]`（JWT，HS256，payload 无 `exp` 字段） |
+| user id 来源 | `localStorage["$_Seko_AI_User_Id"]`（如 `2135071855894355970`） |
+| clientid 来源 | 登录会话产生、随请求头 `clientid` 发送（32 位 hex） |
+| 请求加密 | 有 body 的请求（POST/PUT）必须加密：`encrypt-key` 请求头 + 密文 body |
+| 响应加密 | **所有** `/guodong-api/*`、`/seko-api/seko-canvas/*` 响应都带 `encrypt-key` 响应头，body 为密文 |
+| 加密实现 | 站点 wasm：`/wasm/version.json` → `/wasm/seko_wasm_20260909123627.js` + `seko_wasm_20260909123627_bg.wasm`（137,513 字节，sha256 `3392ea1d…76cfb`） |
+| 生图主链路 | `POST /seko-api/seko-canvas/v1/canvas-node/gen-image` → 轮询 `GET /seko-api/seko-canvas/v1/canvas-node/{nodeId}/detail` |
+| 图片产物 | `https://seko-resource.sensetime.com/STS/seko/prod/guodong-transformer/output/<uuid>/0.jpg`（公网直链，无鉴权、无签名参数） |
+| 默认画布 | 生图必须带 `canvasId`；`GET /seko-api/seko-canvas/v1/canvas?pageNum=1&pageSize=20` 可取列表（**无信封**，见 §6） |
+
+---
+
+## 2. 鉴权头
+
+浏览器里实际发出的头（按出现频率）：
+
+```
+authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...   # 385 字符
+x-user-id:     2135071855894355970
+clientid:      e5cd7e4891bf95d1d19206ce24a7b32e
+timestamp:     1797879191074                                      # 毫秒时间戳
+accept:        application/json
+accept-language: zh
+user-agent:    Mozilla/5.0 (...) Chrome/159.0.0.0 Safari/537.36
+referer:       https://seko.sensetime.com/infinite-canvas
+```
+
+- JWT payload 键：`loginType / loginId / rnStr / clientid / tenantId / userId / userName`，**无 `exp`**。
+  ⇒ 会话不会因为 token 过期而失效；失效场景是登出 / 改密 / 站点主动吊销（届时业务码 401）。
+- 纯 HTTP 复用同一组头即可 200（已实测：积分、画布列表、gen-image、detail）。
+- 用 `fetch` 不带 `Authorization` 会得到 `{"code":401,"msg":"未能读取到有效 token"}`。
+
+---
+
+## 3. 加密层
+
+### 3.1 现象
+
+- 带 body 的请求头里有 `encrypt-key: <base64 88 字符>`，body 是 base64 字符串（不是 JSON）。
+- 响应头里有 `encrypt-key: <base64 172 字符>`，响应 body 是 base64 字符串。
+- 明文 JSON 直接 POST 会得到明文业务错误（服务端不强制加密，但没有 `encrypt-key` 就无法解密响应；
+  且 `/seko-canvas` 的写接口在无加密上下文时回 `{"code":403,"msg":"没有访问权限，请联系管理员授权"}`）。
+
+### 3.2 实现（站点 wasm）
+
+前端在 `LoginContext-*.js` 的 fetch 包装里调用 wasm：
+
+```js
+const m = await import(`/wasm/${filename}.js`); await m.default();
+const { encrypted_body, encrypted_key } = m.encrypt_req(JSON.stringify(json));
+// 加密请求：headers.set("encrypt-key", encrypted_key); body = encrypted_body
+const plain = m.decrypt_resp(await resp.text(), resp.headers.get("encrypt-key"));
+// 例外路径不加密：/seko-agent-script/、guodong-agent、seko-agent-editor、seko-agent-canvas、animo-support、resource/oss/upload、animo-monitor
+```
+
+wasm 内部（Rust 编译，`aes-0.8.4` + `rsa-0.9.9` + `base64-0.22.1` + `num-bigint-dig`）：
+
+- `encrypt_req(body)` → `{encrypted_body, encrypted_key}`；`encrypted_key` 恒 **64 字节**；
+  `encrypted_body` 是 16 字节对齐的 PKCS7 填充密文（7 字节明文 → 16 字节；16 字节 → 32 字节）。
+- `decrypt_resp(encrypted_body, encrypted_key)` → 明文字符串；响应 `encrypt-key` 恒 **128 字节**（RSA-1024 量级）。
+  拿 `encrypt_req` 产出的 key 喂给 `decrypt_resp` 会报 `ERR_RSA_DEC` ⇒ 请求方向与响应方向**不是同一把密钥**，
+  请求体密文无法用该 wasm 解回明文。
+- 入口先做域名校验：`location.hostname` / `location.origin` 不在白名单 → `ERR_DOMAIN_FORBIDDEN`。
+  （用 wazero 跑时只需让 `window.location` 返回 `seko.sensetime.com` / `https://seko.sensetime.com`。）
+- 随机数走 `crypto.getRandomValues(Uint8Array)` → 经 `Uint8Array.prototype.set.call(wasmMemSlice, view)` 拷回 wasm 内存。
+
+### 3.3 Go 侧做法（crypto.go）
+
+不重写算法：**wazero 直接跑官方 wasm**，用 Go 实现 wasm-bindgen 的 33 个 `wbg` 宿主导入
+（对象堆、Uint8Array/subarray/length/set、`crypto.getRandomValues`、window/location、类型判断）。
+
+踩过的坑（改 wasm 版本时先看这条）：
+
+| 坑 | 现象 | 说明 |
+|---|---|---|
+| `__wbg_prototypesetcall` 方向 | 随机数永远读成 0，`encrypt_req` 死循环 | 语义是 `set.call(wasmMemDst, jsSrc)`：**src 是 JS 数组，dst 是 wasm 内存** |
+| `__wbg_require_*` 签名 | 实例化报 `signature mismatch` | `() -> i32`（无参），不是 `(i32)->i32` |
+| Node 探测路径 | getrandom 卡在 Node 分支 | `process/versions/node/require/msCrypto` 一律返回 `undefined`，让它走 WebCrypto |
+| 对象堆 | 长跑内存涨 | `drop` 后进 freelist 复用；`TestEncryptRepeatedCallsDoNotLeakHeap` 守着 |
+
+替换 wasm 的步骤：`curl https://seko.sensetime.com/wasm/version.json` 看新文件名 →
+下载 `_bg.wasm` 覆盖 `assets/`（同时改 `main.go` 的 `go:embed` 行）→ `go test -run TestDecryptRealResponse` 之前先确认端口与导入表没变
+（`wabt` 的 `readWasm().toText()` 或 `strings` 检查 `__wbg_` 前缀）。
+
+---
+
+## 4. 端点全表（NB3 生图相关）
+
+| # | 方法 | 路径 | 鉴权 | 加密 | 作用 |
+|---|---|---|---|---|---|
+| 1 | GET | `/guodong-api/guodong-point-fusion/v1/points/view/current` | ✅ | 响应 | 积分余额：`data.total` |
+| 2 | GET | `/guodong-api/guodong-point-fusion/v1/points/view/check?amount=N` | ✅ | 响应 | 积分是否够扣 N：`data: true/false` |
+| 3 | GET | `/seko-api/seko-canvas/v1/canvas?pageNum=1&pageSize=20` | ✅ | 响应 | 画布列表（**无信封**：`{total, rows:[{id,…}]}`，最新在前） |
+| 4 | GET | `/seko-api/seko-canvas/v1/canvas/{canvasId}` | ✅ | 响应 | 画布详情（`storyId / canvasTitle / canvasNodeCtx`…） |
+| 5 | GET | `/seko-api/seko-canvas/v1/canvas-node/list?canvasId=` | ✅ | 响应 | 画布下节点列表 |
+| 6 | **POST** | `/seko-api/seko-canvas/v1/canvas-node/gen-image` | ✅ | 请求+响应 | **提交生图** → `data.{nodeId, nodeGenId}` |
+| 7 | **GET** | `/seko-api/seko-canvas/v1/canvas-node/{nodeId}/detail` | ✅ | 响应 | **轮询**：`data.node.genStatus` + `data.generations[]` |
+| 8 | PUT | `/seko-api/seko-canvas/v1/canvas-node/{nodeId}/modify-name` | ✅ | 请求 | 重命名节点（前端行为，本服务不需要） |
+| 9 | POST | `/seko-api/seko-canvas/v1/canvas/{canvasId}` | ✅ | 请求 | 保存画布快照（前端行为，本服务不需要） |
+| 10 | GET | `/guodong-api/guodong-studio/v1/stories/settings` | ✅ | 响应 | **全量站点配置**（620KB）：比例/分辨率/背景/画质/模型表/促销表 |
+| 11 | GET | `/guodong-api/guodong-studio/v1/stories/gen-check?imageModel=sky-nano-banana-3` | ✅ | 响应 | 模型配额检查，`{modelQuota:null,quotaLimitEnabled:false}` |
+| 12 | POST | `/guodong-api/guodong-studio/v1/common-api/generation/point/calculator` | ✅ | 请求+响应 | 积分试算（返回 `{points:100,…}`，与图片无关，前端混用） |
+
+未取证：参考图（i2i，`refNodeIds` 需要先通过 OSS 上传/节点创建把图片变成画布节点）、
+`POST /seko-api/seko-canvas/v1/canvas`（用户主动建画布，body 形状未验证——**本服务不新建画布**，只用已有画布）。
+
+### 4.1 提交生图 `POST /seko-api/seko-canvas/v1/canvas-node/gen-image`
+
+请求体（前端 `InfiniteCanvas` chunk 里 `a2(...)` 同名调用；纯 HTTP 复现验证）：
+
+```json
+{
+  "prompt": "一只戴着红色针织帽的橘猫坐在雪夜木屋窗台上，窗外飘雪暖黄灯光，C4D卡通渲染，8K",
+  "canvasId": "2135072510725181441",
+  "visionRatioId": 1,
+  "imageModel": "sky-nano-banana-3",
+  "refNodeIds": [],
+  "resolutionType": 2,
+  "count": 1,
+  "backgroundType": 1
+}
+```
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `prompt` | string | NB3：3 ~ 5000 字 |
+| `canvasId` | string | 必填，画布 id（`GET /v1/canvas` 取） |
+| `visionRatioId` | int | 比例 id：`9:16`=2 · `16:9`=1 · `3:4`=4 · `4:3`=3 · `21:9`=5 · `1:1`=6 |
+| `imageModel` | string | `sky-nano-banana-3`（NB 3 的站内 code） |
+| `resolutionType` | int | 分辨率 id：`2`=1K · `3`=2K · `4`=3K · `5`=4K；NB3 支持 `[2,3,5]`，默认 `2` |
+| `count` | int | 一次出几张：`1` / `2` / `4`（NB3 `supportGenerationLimits=[1,2,4]`） |
+| `refNodeIds` | string[] | 参考图节点 id；文生图传 `[]` |
+| `backgroundType` | int? | 可选：`1` auto · `2` opaque · `3` transparent（NB3 默认 1） |
+
+响应（信封 `{code,msg,data}`）：
+
+```json
+{"code":200,"msg":"操作成功","data":{"nodeId":"2135089391849213953","nodeGenId":"2135089391865991169","nodeGenIds":null}}
+```
+
+- `nodeId` 是轮询主键；`count=2` 时 `nodeGenIds` 仍为 `null`（多图在 detail 的 `generations[]` 里展开）。
+- `genExtraParams` 回显：`{"count":2,"imageQuality":2,"backgroundType":1}`（`imageQuality:2` 是站点默认补的）。
+
+### 4.2 轮询 `GET /seko-api/seko-canvas/v1/canvas-node/{nodeId}/detail`
+
+`data` 有两个键：`node` 与 `generations[]`。
+
+```json
+{
+  "node": {
+    "id": "2135089677867192322",
+    "genStatus": "GENERATING_COMPLETED",
+    "genId": "2135089677883969539",
+    "genFileUrl": "https://seko-resource.sensetime.com/STS/seko/prod/guodong-transformer/output/57a88af2-.../0.jpg",
+    "completedGenCount": 2
+  },
+  "generations": [
+    {"id":"2135089677883969538","genStatus":"GENERATING_COMPLETED","genFileUrl":".../21e967d9-.../0.jpg","resolutionType":2,"visionRatioId":1,"deductPoints":1,"genModel":"sky-nano-banana-3"},
+    {"id":"2135089677883969539","genStatus":"GENERATING_COMPLETED","genFileUrl":".../57a88af2-.../0.jpg","resolutionType":2,"visionRatioId":1,"deductPoints":1,"genModel":"sky-nano-banana-3"}
+  ]
+}
+```
+
+- `node.genStatus`：`GENERATING` → `GENERATING_COMPLETED`（实测 12 ~ 55 秒；`count=2` 约 13 秒，1:1 那次 53 秒）。
+- **多图在 `generations[]`**：`count=2` → 2 条，各自有自己的 `genFileUrl`（文件名都是各自 uuid 目录下的 `0.jpg`，**不是** `0.jpg/1.jpg`）。
+- `generations[].deductPoints` = 该张实际扣的积分（促销期 1K = 1）。
+- 失败终态词未实测（`genFailed` 按 `FAIL/ERROR/CANCEL/REJECT` 包含匹配兜底）。
+
+### 4.3 产物
+
+- `genFileUrl` 为公网直链：`https://seko-resource.sensetime.com/STS/seko/prod/guodong-transformer/output/<uuid>/0.jpg`
+  （带上 `?x-oss-process=image%2Fresize%2Cw_600%2Ch_600` 则是 600px 缩略图；**去掉 query 才是原图**）。
+- 实测原图像素：1K·16:9 → **1344×756**（`1344/756 = 16:9`）；1K·1:1 → **1024×1024**；2K/4K 未逐一实测（2K 约 4.1MP、4K 约 16MP）。
+- 文件带 **C2PA 清单**（Google C2PA Core Generator Library / `c2pa.created` / `trainedAlgorithmicMedia`），JPEG APP11 段。
+
+---
+
+## 5. 模型与计费（stories/settings 解密值）
+
+`sky-nano-banana-3`（全能图片 NB 3）元数据：
+
+| 字段 | 值 |
+|---|---|
+| `defaultResolutionType` / `supportResolutionType` | `2` / `[2,3,5]` → 默认 1K，支持 1K/2K/4K |
+| `defaultImageBackgroundType` / `supportImageBackgroundType` | `1` / `[1,2,3]` |
+| `supportGenerationLimits` | `[1,2,4]` |
+| `maxReferenceCount` / `maxReferenceImageSizeBytes` | `14` / 7 MiB |
+| `aspectRatioList` | `[1..6]`（6 个比例全支持） |
+| `minTextCount` / `maxTextCount` | `3` / `5000` |
+| `supportImageQuality` | `null`（不走 imageQuality 字段） |
+| 目录原价 `pointConsumption` | 1K=4 · 2K=5 · 4K=10 |
+| **促销** `promotions.imageModelPromotion` | `code=sky-nano-banana-3`, `desc=限时25折`, 1K=1 · 2K=2 · 4K=4；`startTime=1797249600000`（2026-12-14 20:00:00）→ `endTime=1797955199999`（**2026-12-22 23:59:59**，UTC+8） |
+
+实测对账：1K 出图后积分 110 → 108 → 106（每次 -1）；`detail.generations[].deductPoints=1`；`count=2` 扣 2。
+促销过期后价格自动回到 `4 / 5 / 10`（`models.go` 的 `promoEndAt` 用时间判断）。
+
+其它（同期仍在架的）促销：`kling-image-4-0` 2K 限时免费（已过期）、`volc_seedream_v55` 6折（已过期）等，与 NB3 无关。
+
+---
+
+## 6. 踩坑清单
+
+1. **画布列表没有 `{code,msg,data}` 信封**：直接 `{total, rows}`（`skills` 列表接口也一样）。
+2. **响应一律加密**：`/guodong-api/*` 与 `/seko-api/seko-canvas/*` 的每个 200 响应都带 `encrypt-key` 头，必须解密后才能读 JSON。
+3. **`encrypt-key` 请求头只在有 body 时有**；GET 不带也能通。
+4. **明文 body 会被拒**：无 `encrypt-key` 的 `gen-image` POST 得到 `{"code":403,"msg":"没有访问权限，请联系管理员授权"}`（不是 401）。
+5. **多图不在 `nodeGenIds`**：`nodeGenIds:null`，结果在 `detail.generations[]`；每张 `genFileUrl` 各自的 uuid 目录。
+6. **缩略图 vs 原图**：`genFileUrl` 无 query 是原图；带 `x-oss-process=image/resize,w_600,h_600` 是缩略图。
+7. **生成耗时波动大**：16:9·1K 约 12~22s；1:1·1K 一次 53s ⇒ 轮询超时别设太短（本服务默认 120s）。
+8. **参考图 i2i 未打通**：`refNodeIds` 需要画布上已存在的图片节点（要走上上传/建节点链路，本次未取证）。
+9. **站点 wasm 更新**：`/wasm/version.json` 的 `filename` 带日期；换版本后必须重新核对 `wbg` 导入表与解密向量。
+
+---
+
+## 7. 实测时间线
+
+| 时间（UTC+8） | 动作 | 结果 |
+|---|---|---|
+| 12-22 01:56 | 手机号登录（短信验证码过阿里云滑块，wasm 域内） | 登录成功，积分 110 |
+| 02:40 | 画布节点 NB3 1K 生图 | 18s，-1 分，1344×756，带 C2PA |
+| 02:42 | 画布节点 NB3 1K 重跑 | -1 分（108→107） |
+| 02:5x | 抓包 → 发现加密层 → wazero 跑官方 wasm 成功解密响应 | 21/28 条解密成功（其余为 20k 截断） |
+| 03:0x | 纯 HTTP（Go wasm 加密）提交 `gen-image`（16:9·1K·n=1） | 200，12.2s 出图，扣 1 分 |
+| 03:0x | 纯 HTTP `count=2`（+`backgroundType:1`） | 200，`generations[]` 2 条，扣 2 分 |
+| 03:10 | seko2api 端到端：`POST /v1/images/generations` size=16:9 | 21.9s，`size=1344x756` |
+| 03:11 | seko2api：默认 size + `response_format=b64_json` | 53.7s，`1024x1024`，b64 解码 JPEG 正常 |

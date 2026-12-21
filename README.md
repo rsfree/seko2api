@@ -3,7 +3,8 @@
 把商汤 **Seko**（`seko.sensetime.com`）网页端「无限画布」的生图 / 生视频能力反代成 OpenAI 风格 API。
 
 - **图片**：`POST /v1/images/generations` — NB 3（`sky-nano-banana-3`），文生图，同步出结果
-- **视频**：`POST /v1/videos` → `GET /v1/videos/{id}` → `GET /v1/videos/{id}/content` — SekoVideo 2.0（`Seko-2-0-r2v`，全能参考），异步任务
+- **视频（方舟协议面，推荐）**：`POST /api/v3/contents/generations/tasks` → `GET /api/v3/contents/generations/tasks/{id}`（+ 列表 / DELETE / 回调 / dry-run）— 逐字对齐火山方舟 Seedance 视频生成契约：创建只回 `{id}`、六态任务对象、方舟错误信封（见 §2.7 与 [`docs/ark-protocol.md`](docs/ark-protocol.md)）
+- **视频（`/v1/videos` 自定义面，v0.2）**：`POST /v1/videos` → `GET /v1/videos/{id}` → `GET /v1/videos/{id}/content` — 同一上游、同一模型的简化异步任务面
 - 单二进制、无浏览器运行时：请求/响应的混合加密直接用 [wazero](https://wazero.io) 跑站点自己的 wasm（见 `crypto.go`）
 - 纯 HTTP 调上游：提交（`gen-image` / `multi-ref-video`）→ 轮询节点 `detail` → 取 `genFileUrl`
 - 一个账号一条登录态（Bearer + userId + clientid），可配多个账号轮询
@@ -15,6 +16,7 @@
 接口逆向细节、加密层、全端点表、踩坑：
 [`docs/upstream/seko-nb3-api.md`](docs/upstream/seko-nb3-api.md)（图片）、
 [`docs/upstream/seko-video-api.md`](docs/upstream/seko-video-api.md)（视频）。
+方舟协议面的映射 / 降级矩阵 / 状态机 / 错误码 / 未做清单：[`docs/ark-protocol.md`](docs/ark-protocol.md)。
 
 ---
 
@@ -68,6 +70,23 @@ curl http://127.0.0.1:8790/v1/videos/2135094571975692289 -H "Authorization: Bear
 
 # 3) 下载成片（代理上游 mp4 字节）
 curl -o out.mp4 http://127.0.0.1:8790/v1/videos/2135094571975692289/content -H "Authorization: Bearer sk-seko"
+```
+
+方舟协议面（推荐；先 dry-run，零计费看计划）：
+
+```bash
+# dry-run：完整校验 + 翻译，回显将要发给上游的 payload，不调用上游、不落任务、不扣积分
+curl -X POST http://127.0.0.1:8790/api/v3/contents/generations/tasks \
+  -H "Authorization: Bearer sk-seko" -H "X-Avm-Dry-Run: 1" -H "Content-Type: application/json" \
+  -d '{"model":"seko-video-2.0","content":[{"type":"text","text":"一只橘猫在雪夜木屋窗台上伸懒腰 --rs 480p --rt 16:9 --dur 5"}]}'
+
+# 真提交（计费！480p = 1 分/秒，5s = 5 分）→ 200 {"id":"cgt-20261222080000-abcde"}
+curl -X POST http://127.0.0.1:8790/api/v3/contents/generations/tasks \
+  -H "Authorization: Bearer sk-seko" -H "Content-Type: application/json" \
+  -d '{"model":"seko-video-2.0","content":[{"type":"text","text":"一只橘猫在雪夜木屋窗台上伸懒腰，镜头缓慢推近"}],"resolution":"480p","duration":5}'
+
+# 轮询：running → succeeded（content.video_url）/ failed（error）
+curl http://127.0.0.1:8790/api/v3/contents/generations/tasks/cgt-20261222080000-abcde -H "Authorization: Bearer sk-seko"
 ```
 
 ---
@@ -187,6 +206,53 @@ curl -o out.mp4 http://127.0.0.1:8790/v1/videos/2135094571975692289/content -H "
 
 任务表为**内存态**（`id` 即上游节点 id）：进程重启后 `GET /v1/videos/{id}` 会 404（上游记录仍在，可重新提交或按 nodeId 手动查）。
 
+### 2.7 方舟协议面（`/api/v3/contents/generations/tasks`，v0.3）
+
+逐字对齐火山方舟 Seedance 视频生成协议（`video-adapter` canonical 契约）。完整映射/降级/错误表见 [`docs/ark-protocol.md`](docs/ark-protocol.md)。
+
+| 方法 | 路径 | 响应 |
+|---|---|---|
+| `POST` | `/api/v3/contents/generations/tasks` | `200 {"id":"cgt-YYYYMMDDHHMMSS-xxxxx"}`（**只有 id**，没有 status / content） |
+| `GET` | `/api/v3/contents/generations/tasks/{id}` | canonical 任务对象（见下） |
+| `GET` | `/api/v3/contents/generations/tasks` | `{items:[…],total}`；`filter.status` / `filter.model` / `filter.service_tier` / `filter.task_ids`（重复）/ `page_num` / `page_size` |
+| `DELETE` | `/api/v3/contents/generations/tasks/{id}` | 终态记录 → `200 {}`；`running` → `400`（上游无取消端点，不假装取消） |
+
+**请求**（`content[]` 多模态序列；本渠道只打通纯文本）：
+
+| 字段 | 取值 | 说明 |
+|---|---|---|
+| `model` | `seko-video-2.0`（别名 `seko-video` / `SekoVideo 2.0` / `Seko-2-0-r2v`） | 响应回显客户端原名 |
+| `content` | `[{"type":"text","text":"..."}]`；多个 text 换行拼接；空 text / null 归一化删掉 | 任何 `image_url` / `video_url` / `audio_url` / `draft_task` → **400** `InvalidParameter.UnsupportedParameter`（不静默降级） |
+| `resolution` | `480p` / `720p`（默认 `720p`） | `1080p` / `2k` / `4k` → 400（需付费会员） |
+| `ratio` | `16:9`(默认) `9:16` `4:3` `3:4` `21:9` `1:1` | `adaptive` → 400 |
+| `duration` | 4–15 整数秒（默认 5）；`-1` 不支持 | `frames` → 400 |
+| `generate_audio` | 恒为 `true`（成片固定带 aac 音轨） | 传 `false` → 400 |
+| 其它 | `watermark=true` / `camera_fixed=true` / `seed≠-1` / `service_tier=flex` / `output_format=mov` / `draft=true` / `return_last_frame=true` / `tools` / `priority≠0` / `omni_reference_task_type≠auto` → **400 UnsupportedParameter** | `watermark=false`、`seed=-1`、`generate_audio=true` 等默认值放行 |
+| `execution_expires_after` | `[3600,259200]`，默认 172800 | 本地看门狗：超时 → `expired` |
+| `safety_identifier` | ≤64 字符 | 原样回显 |
+| `callback_url` | http(s) 绝对 URL | 状态迁移时推送（同查询响应体）；5s 超时、最多 3 次；出站过 SSRF 守卫（只允许公网地址） |
+| 弱校验后缀 | 提示词尾部 `--rs/--rt/--dur/--seed/--cf/--wm`（及全称） | 解析并剥离后走同一套校验；body 字段优先，冲突记 warning；非法值 400 |
+
+**任务对象**（`GET` / 回调同一份）：六态 `queued`·`running`·`succeeded`·`failed`·`expired`·`cancelled`
+（本渠道只产生 `running` → `succeeded` / `failed` / `expired`；上游无取消端点）。
+
+```json
+{"id":"cgt-…","model":"seko-video-2.0","status":"succeeded",
+ "content":{"video_url":"https://seko-resource.sensetime.com/…mp4"},
+ "created_at":1797881188,"updated_at":1797881234,
+ "resolution":"720p","ratio":"16:9","duration":5,"framespersecond":24,
+ "service_tier":"default","execution_expires_after":172800,
+ "generate_audio":true,"draft":false,"priority":0,"output_format":"mp4"}
+```
+
+- 非终态**没有** `content` / `error` / `duration` 等键（键缺失，不是 `null`）；`error{code,message}` 仅 `failed` / `expired`；`succeeded` 没有 `error` 键。
+- `duration` 是实际时长 `floor(秒)`（5.167 → 5），JSON 整数。**不编造** `usage` / `seed` / `frames`（上游按积分计费，无 token 计量）。
+- **产物闸门**：上游报 `GENERATING_COMPLETED` 但没 `genFileUrl` → 继续 `running`，超 `artifact_wait_s`（默认 120s）判 `failed` + `ArtifactMissing`；反过来「非终态但已有 `genFileUrl`」→ 直接 `succeeded`；未知状态词 → 收敛 `running`。
+- **错误信封** `{"error":{"code","message","type","param?"}}`：400 `InvalidParameter(.UnsupportedParameter)` / `MissingParameter`；401 `AuthenticationError`；404 `InvalidEndpointOrModel.NotFound`（模型）/ `InvalidEndpoint.NotFound`（任务或跨 API Key）；429 `QuotaExceeded`（积分不足，带 `Retry-After: 60`）/ `RateLimitExceeded.EndpointRPMExceeded`；502 `upstream_authentication_failed`（自造码，上游凭证失效）；500 `InternalServiceError`；504 `RequestTimeout`。
+- **dry-run**：`X-Avm-Dry-Run: 1`（或 `X-Dry-Run: 1`）→ 回 `{dry_run:true,billed:false,canonical{…},upstream{method,path,payload},estimated_points,warnings[]}`，**不调上游、不落任务、不扣积分**。
+- **持久化**：任务存文件 `task_store_path`（默认 `data/ark_tasks.json`，0600，原子写）；重启后终态任务直接可查、非终态继续回查上游。任务绑定创建它的 API Key 指纹（HMAC），换 key 查 → 404 且不发上游请求。
+- **后台协调器**：`ark_worker_interval_s > 0` 时启用（周期性过期判定 + 带 `callback_url` 任务的上游回查与推送）。
+
 ---
 
 ## 3. 配置
@@ -203,7 +269,10 @@ curl -o out.mp4 http://127.0.0.1:8790/v1/videos/2135094571975692289/content -H "
   ],
   "poll_interval_ms": 1500,
   "generation_timeout_s": 420,
-  "max_concurrent_per_account": 4
+  "max_concurrent_per_account": 4,
+  "task_store_path": "data/ark_tasks.json",
+  "ark_worker_interval_s": 15,
+  "artifact_wait_s": 120
 }
 ```
 
@@ -212,9 +281,13 @@ curl -o out.mp4 http://127.0.0.1:8790/v1/videos/2135094571975692289/content -H "
 | `api_keys` | 客户端 Bearer 列表。约定：`sk-` + 二级域名，本服务用 `sk-seko` |
 | `accounts[].canvas_id` | 留空 → 启动后首次用到时 `GET /v1/canvas` 取第一条画布并缓存。**不会新建画布** |
 | `max_concurrent_per_account` | 每账号同时在跑的请求数（信号量） |
+| `task_store_path` | 方舟面任务库文件（默认 `data/ark_tasks.json`；0600；含随机 `secret` 用于 API Key 指纹） |
+| `ark_worker_interval_s` | 后台协调器周期（秒）。`0` = 关闭（默认）；建议 15，用于回调推送与过期看门狗 |
+| `artifact_wait_s` | 产物闸门等待（秒，默认 120）：上游报成功但无产物超过此值 → `failed` + `ArtifactMissing` |
 
 环境变量覆盖（适合只把密钥放环境里）：`SEKO2API_LISTEN`、`SEKO2API_API_KEYS`（逗号分隔）、
-`SEKO2API_TOKEN` + `SEKO2API_USER_ID` + `SEKO2API_CLIENTID`（+ 可选 `SEKO2API_CANVAS_ID`）、`SEKO2API_CONFIG`。
+`SEKO2API_TOKEN` + `SEKO2API_USER_ID` + `SEKO2API_CLIENTID`（+ 可选 `SEKO2API_CANVAS_ID`）、`SEKO2API_CONFIG`、
+`SEKO2API_TASK_STORE_PATH`、`SEKO2API_ARK_WORKER_INTERVAL_S`。
 
 多账号：`accounts[]` 里加多项即可，按轮询选号（每账号独立并发闸）。
 
@@ -238,8 +311,11 @@ localStorage.getItem('$_Seko_AI_User_Id')   // → user_id
 ## 5. 测试
 
 ```bash
-go test ./...     # <1s：size/别名/积分表/多图终态判定/视频模型与解析 + 真实加密响应解密向量 + Encrypt 结构断言
+go test ./...     # ~2s：图片 size/别名/积分表/多图终态 + 真实加密响应解密向量 + 视频模型与解析
+                  #      + 方舟协议面（校验 50+ 用例 / 后缀剥离 / 状态归一 / 白名单 / 假上游全链路 / 持久化 / 回调 / SSRF）
 ```
+
+方舟协议面测试**全部零计费**（假 Seko 上游 + 合成时间，见 `docs/ark-protocol.md` §7）；响应样本已过 `video-adapter` 的 JSON Schema。
 
 - `TestDecryptRealResponse` 用的是 2026-12-22 抓到的真实 `encrypt-key` + 密文（gen-check 响应），
   是 wasm 胶水层最硬的回归；站点换 wasm 版本时它先红。
@@ -263,7 +339,12 @@ go test ./...     # <1s：size/别名/积分表/多图终态判定/视频模型�
 | 视频 · 1080p / 2k | ❌ 需付费会员（`minMembershipLevel=BASIC`），当前账号 FREE，接口 400 |
 | 图生图（`image` / `mask`） | ❌ 未取证：`refNodeIds` 需先把图片变成画布节点（OSS 上传 / 建节点链路未逆向）；现在显式 400 |
 | `background=transparent` | ⚠️ 上游不稳定：实测 3:4·1K 透明背景被上游判 `TIMEOUT` 且扣 1 分；`opaque` / `auto` 正常 |
-| 视频任务表 | ⚠️ 内存态（重启丢列表）；`id` 即上游 `nodeId`，记录本身在上游保留 |
+| 视频任务表（`/v1/videos`） | ⚠️ 内存态（重启丢列表）；`id` 即上游 `nodeId`，记录本身在上游保留 |
+| 方舟协议面（`/api/v3/…`） | ✅ 创建/查询/列表/DELETE/回调/dry-run；任务持久化（文件）、凭证绑定、六态归一、错误信封 |
+| 方舟面 · 参考素材（image/video/audio/draft_task） | ❌ 400 UnsupportedParameter（`referenceNodes` 需画布素材节点，未打通） |
+| 方舟面 · 产物转存 | ❌ 未做：透传 Seko 直链；Seko 链接寿命 `[未取证]`，别当永久资产 |
+| 方舟面 · `usage` | ❌ 不伪造（Seko 按积分计费，无 token 计量；`usage` 键不出现） |
+| 方舟面 · 记录清理 | ❌ 未做自动 prune |
 | 多账号 / 积分轮换 / 管理面板 | 多账号轮询已支持；面板、签到、积分对账未做 |
 | 促销到期 | `promoEndAt = 2026-12-22 23:59:59 (+08)`，过期后 `PointsFor` 自动回原价（1K=4/2K=5/4K=10），`usage.points` 以上游 `deductPoints` 为准 |
 | 部署 | 仅本地 `127.0.0.1:8790`；上 `ai-prod`（nginx + `seko.1task.cn`）待用户点头 |
@@ -279,9 +360,13 @@ crypto.go      wazero 跑官方 wasm：wasm-bindgen wbg 宿主胶水（对象堆
 seko.go        上游客户端：加密请求/解密响应、积分、画布列表、gen-image、multi-ref-video、节点 detail
 models.go      图片模型注册表 + size 语法纯函数（比例/档位/像素吸附、n、background、积分表）
 video.go       视频模型注册表 + /v1/videos 三个 handler + 任务表（内存态）
+ark_protocol.go  方舟协议纯转换层：请求校验 / 弱校验后缀剥离 / 上游映射 / 六态归一 / 白名单渲染
+ark_store.go     方舟任务文件库（原子写、跨实例可读）+ API Key 指纹（HMAC）
+ark_api.go       方舟面 HTTP handler + dry-run + 回调推送（SSRF 守卫）+ 后台协调器
 api.go         HTTP handler：/v1/images/generations、/v1/models、/healthz、错误映射、图片尺寸探测
 errors.go      方舟错误信封
 assets/seko_wasm_20260909123627_bg.wasm   站点 wasm（sha256 3392ea1d…76cfb，137,513 B）
 docs/upstream/seko-nb3-api.md             图片接口逆向记录
 docs/upstream/seko-video-api.md           视频接口逆向记录
+docs/ark-protocol.md                      方舟协议面：映射 / 降级矩阵 / 状态机 / 错误表 / 未做清单
 ```

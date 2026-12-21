@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -152,7 +153,9 @@ func TestParseVideoSize(t *testing.T) {
 }
 
 // newTestService 构造一个不碰上游的 Service（仅用于校验类路径；sk 的 WC 为 nil 也不会被调到）。
-func newTestService() *Service {
+// 任务库落在 t.TempDir() 下，不污染仓库 data/。
+func newTestService(t *testing.T) *Service {
+	t.Helper()
 	cfg := &Config{
 		APIKeys:                 []string{"k"},
 		DefaultModel:            "seko-nb3",
@@ -160,8 +163,14 @@ func newTestService() *Service {
 		PollIntervalMS:          10,
 		GenerationTimeoutS:      5,
 		MaxConcurrentPerAccount: 1,
+		TaskStorePath:           filepath.Join(t.TempDir(), "ark_tasks.json"),
+		ArtifactWaitS:           120,
 	}
-	return NewService(cfg, NewSeko(nil))
+	svc, err := NewService(cfg, NewSeko(nil))
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	return svc
 }
 
 func doJSON(t *testing.T, svc *Service, method, path, body string) *httptest.ResponseRecorder {
@@ -175,7 +184,7 @@ func doJSON(t *testing.T, svc *Service, method, path, body string) *httptest.Res
 }
 
 func TestVideoCreateValidation(t *testing.T) {
-	svc := newTestService()
+	svc := newTestService(t)
 	cases := []struct {
 		name string
 		body string
@@ -213,7 +222,7 @@ func TestVideoCreateValidation(t *testing.T) {
 }
 
 func TestVideoGetAndContentNotFound(t *testing.T) {
-	svc := newTestService()
+	svc := newTestService(t)
 	rec := doJSON(t, svc, http.MethodGet, "/v1/videos/does-not-exist", "")
 	if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "not found") {
 		t.Fatalf("GET unknown: %d %s", rec.Code, rec.Body.String())
@@ -225,7 +234,7 @@ func TestVideoGetAndContentNotFound(t *testing.T) {
 }
 
 func TestModelsListIncludesVideo(t *testing.T) {
-	svc := newTestService()
+	svc := newTestService(t)
 	rec := doJSON(t, svc, http.MethodGet, "/v1/models", "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("models status=%d", rec.Code)

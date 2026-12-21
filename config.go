@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -27,6 +28,10 @@ type Config struct {
 	PollIntervalMS          int       `json:"poll_interval_ms"`
 	GenerationTimeoutS      int       `json:"generation_timeout_s"`
 	MaxConcurrentPerAccount int       `json:"max_concurrent_per_account"`
+	// 方舟协议面（/api/v3/contents/generations/tasks）
+	TaskStorePath      string `json:"task_store_path"`       // 任务持久化文件（默认 data/ark_tasks.json）
+	ArkWorkerIntervalS int    `json:"ark_worker_interval_s"` // 后台协调器周期（秒）；0 = 关闭（默认）
+	ArtifactWaitS      int    `json:"artifact_wait_s"`       // 产物闸门：报成功但无产物的最长等待（秒，默认 120）
 }
 
 func (c *Config) applyDefaults() {
@@ -45,6 +50,12 @@ func (c *Config) applyDefaults() {
 	if c.MaxConcurrentPerAccount <= 0 {
 		c.MaxConcurrentPerAccount = 4
 	}
+	if c.TaskStorePath == "" {
+		c.TaskStorePath = "data/ark_tasks.json"
+	}
+	if c.ArtifactWaitS <= 0 {
+		c.ArtifactWaitS = 120
+	}
 }
 
 func (c *Config) PollInterval() time.Duration {
@@ -52,6 +63,12 @@ func (c *Config) PollInterval() time.Duration {
 }
 func (c *Config) GenerationTimeout() time.Duration {
 	return time.Duration(c.GenerationTimeoutS) * time.Second
+}
+func (c *Config) ArkWorkerInterval() time.Duration {
+	return time.Duration(c.ArkWorkerIntervalS) * time.Second
+}
+func (c *Config) ArtifactWait() time.Duration {
+	return time.Duration(c.ArtifactWaitS) * time.Second
 }
 
 // LoadConfig 读取配置文件；文件不存在时允许完全靠环境变量启动。
@@ -72,6 +89,14 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if v := strings.TrimSpace(os.Getenv("SEKO2API_API_KEYS")); v != "" {
 		cfg.APIKeys = splitNonEmpty(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("SEKO2API_TASK_STORE_PATH")); v != "" {
+		cfg.TaskStorePath = v
+	}
+	if v := strings.TrimSpace(os.Getenv("SEKO2API_ARK_WORKER_INTERVAL_S")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			cfg.ArkWorkerIntervalS = n
+		}
 	}
 	if tok := strings.TrimSpace(os.Getenv("SEKO2API_TOKEN")); tok != "" {
 		cfg.Accounts = append(cfg.Accounts, Account{

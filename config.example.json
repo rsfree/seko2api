@@ -15,5 +15,8 @@
   ],
   "poll_interval_ms": 1500,
   "generation_timeout_s": 120,
-  "max_concurrent_per_account": 4
+  "max_concurrent_per_account": 4,
+  "task_store_path": "data/ark_tasks.json",
+  "ark_worker_interval_s": 0,
+  "artifact_wait_s": 120
 }

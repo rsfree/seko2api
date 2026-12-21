@@ -29,7 +29,7 @@ import (
 	"unicode/utf8"
 )
 
-const serviceVersion = "v0.2.0"
+const serviceVersion = "v0.3.0"
 
 type Service struct {
 	cfg      *Config
@@ -39,12 +39,19 @@ type Service struct {
 	acctSem  []chan struct{}
 	canvasMu sync.Mutex
 	canvasID map[string]string
-	// 视频任务（异步）：id → task；重启后丢失（id 即上游节点 id，可凭账号重新查询，但任务列表不落盘）。
+	// 视频任务（/v1/videos 自定义面的内存态任务表）：id → task；重启后丢失。
 	videoMu sync.Mutex
 	videos  map[string]*videoTask
+	// 方舟协议面（/api/v3/contents/generations/tasks）：任务持久化在文件存储里（重启不丢）。
+	ark     *arkStore
+	arkHTTP *http.Client // 回调出站客户端（SSRF 守卫）
 }
 
-func NewService(cfg *Config, sk *Seko) *Service {
+func NewService(cfg *Config, sk *Seko) (*Service, error) {
+	store, err := OpenArkStore(cfg.TaskStorePath)
+	if err != nil {
+		return nil, fmt.Errorf("open ark task store: %w", err)
+	}
 	svc := &Service{
 		cfg:      cfg,
 		sk:       sk,
@@ -52,11 +59,13 @@ func NewService(cfg *Config, sk *Seko) *Service {
 		acctSem:  make([]chan struct{}, len(cfg.Accounts)),
 		canvasID: map[string]string{},
 		videos:   map[string]*videoTask{},
+		ark:      store,
+		arkHTTP:  newArkCallbackClient(),
 	}
 	for i := range svc.acctSem {
 		svc.acctSem[i] = make(chan struct{}, cfg.MaxConcurrentPerAccount)
 	}
-	return svc
+	return svc, nil
 }
 
 func (svc *Service) Routes() http.Handler {
@@ -67,18 +76,29 @@ func (svc *Service) Routes() http.Handler {
 	mux.HandleFunc("GET /v1/videos/{id}/content", svc.auth(svc.handleVideoContent))
 	mux.HandleFunc("GET /v1/models", svc.auth(svc.handleModels))
 	mux.HandleFunc("GET /healthz", svc.handleHealthz)
+
+	// 方舟（Seedance 原生）视频生成协议面：路径逐字等于原生，不加前缀、不加路径段。
+	mux.HandleFunc("POST /api/v3/contents/generations/tasks", svc.arkAuth(svc.handleArkCreate))
+	mux.HandleFunc("GET /api/v3/contents/generations/tasks", svc.arkAuth(svc.handleArkList))
+	mux.HandleFunc("GET /api/v3/contents/generations/tasks/{id}", svc.arkAuth(svc.handleArkGet))
+	mux.HandleFunc("DELETE /api/v3/contents/generations/tasks/{id}", svc.arkAuth(svc.handleArkDelete))
 	return mux
 }
 
 // ---- 鉴权 ----
 
-func (svc *Service) authorized(r *http.Request) bool {
+// bearerKey 取 Authorization: Bearer <key> 里的 key（大小写不敏感地认 scheme）。
+func bearerKey(r *http.Request) string {
 	h := r.Header.Get("Authorization")
 	const p = "bearer "
 	if len(h) <= len(p) || !strings.EqualFold(h[:len(p)], p) {
-		return false
+		return ""
 	}
-	key := strings.TrimSpace(h[len(p):])
+	return strings.TrimSpace(h[len(p):])
+}
+
+// authorizedKey 校验 key 是否在 api_keys 白名单里（常数时间比较）。
+func (svc *Service) authorizedKey(key string) bool {
 	if key == "" {
 		return false
 	}
@@ -88,6 +108,10 @@ func (svc *Service) authorized(r *http.Request) bool {
 		}
 	}
 	return false
+}
+
+func (svc *Service) authorized(r *http.Request) bool {
+	return svc.authorizedKey(bearerKey(r))
 }
 
 func (svc *Service) auth(next http.HandlerFunc) http.HandlerFunc {

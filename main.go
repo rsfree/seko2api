@@ -1,6 +1,10 @@
 package main
 
-// seko2api — 把商汤 Seko（seko.sensetime.com）网页端的「无限画布」生图接口反代成 OpenAI Images 风格 API。
+// seko2api — 把商汤 Seko（seko.sensetime.com）网页端「无限画布」的生图 / 生视频接口反代成标准协议。
+//
+//	/images   POST /v1/images/generations（OpenAI Images 风格，NB3 文生图）
+//	视频      POST /v1/videos + GET /v1/videos/{id}[/content]（自定义异步任务面，v0.2）
+//	视频      POST/GET/DELETE /api/v3/contents/generations/tasks（火山方舟 Seedance 原生协议面，v0.3）
 //
 // 单体二进制，零 JS/浏览器运行时：请求加密层直接用 wazero 跑站点自己的 wasm（见 crypto.go）。
 //
@@ -44,7 +48,11 @@ func main() {
 	}
 
 	sk := NewSeko(wc)
-	svc := NewService(cfg, sk)
+	svc, err := NewService(cfg, sk)
+	if err != nil {
+		log.Fatalf("init service: %v", err)
+	}
+	svc.startArkWorker(ctx)
 
 	srv := &http.Server{
 		Addr:              cfg.Listen,

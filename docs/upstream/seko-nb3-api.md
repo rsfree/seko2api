@@ -113,9 +113,10 @@ wasm 内部（Rust 编译，`aes-0.8.4` + `rsa-0.9.9` + `base64-0.22.1` + `num-b
 | 10 | GET | `/guodong-api/guodong-studio/v1/stories/settings` | ✅ | 响应 | **全量站点配置**（620KB）：比例/分辨率/背景/画质/模型表/促销表 |
 | 11 | GET | `/guodong-api/guodong-studio/v1/stories/gen-check?imageModel=sky-nano-banana-3` | ✅ | 响应 | 模型配额检查，`{modelQuota:null,quotaLimitEnabled:false}` |
 | 12 | POST | `/guodong-api/guodong-studio/v1/common-api/generation/point/calculator` | ✅ | 请求+响应 | 积分试算（返回 `{points:100,…}`，与图片无关，前端混用） |
+| 13 | **POST** | `/guodong-api/resource/oss/upload` | ✅ | **不加密**（multipart） | **上传参考图**：`multipart/form-data` 字段 `file` → `data.{path,url,ossId}`（见 §4.4） |
+| 14 | **POST** | `/seko-api/seko-canvas/v1/canvas-node` | ✅ | 请求+响应 | **建画布节点**（上传的图片 → `IMAGE` 节点，`genType=IMAGE_UPLOAD`）→ `data.nodeId`（见 §4.4） |
 
-未取证：参考图（i2i，`refNodeIds` 需要先通过 OSS 上传/节点创建把图片变成画布节点）、
-`POST /seko-api/seko-canvas/v1/canvas`（用户主动建画布，body 形状未验证——**本服务不新建画布**，只用已有画布）。
+未取证：`POST /seko-api/seko-canvas/v1/canvas`（用户主动建画布，body 形状见 §4.4 附注——**本服务不新建画布**，只用已有画布）。
 
 ### 4.1 提交生图 `POST /seko-api/seko-canvas/v1/canvas-node/gen-image`
 
@@ -142,7 +143,7 @@ wasm 内部（Rust 编译，`aes-0.8.4` + `rsa-0.9.9` + `base64-0.22.1` + `num-b
 | `imageModel` | string | `sky-nano-banana-3`（NB 3 的站内 code） |
 | `resolutionType` | int | 分辨率 id：`2`=1K · `3`=2K · `4`=3K · `5`=4K；NB3 支持 `[2,3,5]`，默认 `2` |
 | `count` | int | 一次出几张：`1` / `2` / `4`（NB3 `supportGenerationLimits=[1,2,4]`） |
-| `refNodeIds` | string[] | 参考图节点 id；文生图传 `[]` |
+| `refNodeIds` | string[] | 参考图节点 id（画布上已存在的 `IMAGE` 节点，含上传节点与生成结果节点）；文生图传 `[]`。单张 = 图生图，多张 = 多图参考（顺序即参考顺序，实测 2026-12-22，见 §4.4） |
 | `backgroundType` | int? | 可选：`1` auto · `2` opaque · `3` transparent（NB3 默认 1） |
 
 响应（信封 `{code,msg,data}`）：
@@ -186,6 +187,48 @@ wasm 内部（Rust 编译，`aes-0.8.4` + `rsa-0.9.9` + `base64-0.22.1` + `num-b
 - 实测原图像素：1K·16:9 → **1344×756**（`1344/756 = 16:9`）；1K·1:1 → **1024×1024**；2K/4K 未逐一实测（2K 约 4.1MP、4K 约 16MP）。
 - 文件带 **C2PA 清单**（Google C2PA Core Generator Library / `c2pa.created` / `trainedAlgorithmicMedia`），JPEG APP11 段。
 
+### 4.4 参考图：上传 → 建节点 → `refNodeIds`（图生图 / 多图生图，2026-12-22 实测）
+
+前端「把图片拖进画布作为参考」的三步链路（本服务 `image` 字段已按此实现）：
+
+1. **上传图片**（`POST /guodong-api/resource/oss/upload`，`multipart/form-data`，字段名 `file`，**不加密**，走 `/guodong-api` 前缀）：
+
+   ```bash
+   curl -X POST https://seko.sensetime.com/guodong-api/resource/oss/upload \
+     -H "authorization: Bearer <token>" -H "x-user-id: <uid>" -H "clientid: <cid>" -H "timestamp: <ms>" \
+     -F "file=@ref.jpg;type=image/jpeg"
+   # → {"code":200,"data":{"fileName":null,"ossId":"…","path":"STS/seko/prod/2026/12/22/<hash>.jpg","url":"https://seko-prod.oss-cn-shenzhen.aliyuncs.com/…?X-Amz-…"},"msg":"操作成功"}
+   ```
+
+2. **建画布节点**（`POST /seko-api/seko-canvas/v1/canvas-node`，加密）：
+
+   ```json
+   {"bizId":"","canvasId":"<c>","filePath":"<上一步 data.path>","fileSource":"USER_UPLOAD","nodeType":"IMAGE",
+    "storyId":"","refNodeIds":[],"prompt":"","visionRatioId":1}
+   # → {"code":200,"data":{"nodeId":"2135353949762809857","nodeGenId":"…","nodeGenIds":null}}
+   ```
+
+   节点类型枚举：`nodeType` ∈ `AUDIO | IMAGE | VIDEO | TEXT | PREVIS_3D`；`fileSource` ∈ `USER_UPLOAD | ALGO_GENERATION | NODE_COPY | …`。
+   该节点 `genType=IMAGE_UPLOAD`、`genStatus=GENERATING_COMPLETED`，**不扣积分**。
+
+3. **生图带参考**：正常 `gen-image` 请求，`refNodeIds` 填上一步的 `nodeId` 列表。
+
+实测结论：
+
+| 用例 | 请求 | 结果 |
+|---|---|---|
+| 单图参考（图生图） | `refNodeIds=[<柴犬海滩图节点>]`，prompt 要求「把柴犬换成戴墨镜的橘猫，保留草帽/冲浪板/海滩/构图」 | 15.7s，`deductPoints=1`，产物完全保留构图，柴犬→戴墨镜+草帽的橘猫 ✓ |
+| 多图参考（2 张） | `refNodeIds=[<柴犬节点>,<抹茶拿铁节点>]`，prompt 要求「参考图1的猫与图2的抹茶拿铁，生成猫坐在木桌前、桌上有抹茶拿铁」 | 24.6s，`deductPoints=1`，两个参考元素都进入新场景 ✓ |
+| 计费 | 单图 / 双图参考 1K·16:9 | 均为 **1 分**（与文生图同价，`genExtraParams` 无额外计费字段） |
+
+- 站点模型元数据：`supportEditImage=true`、`editImageDesc="支持多图参考"`、`maxReferenceCount=14`、`maxReferenceImageSizeBytes=7340032`（7 MiB）。
+- 参考图节点与生成节点都留在账号画布上（`canvas-node/list?canvasId=` 可查）；服务端不做清理。
+- `gen-image` body 里没有 mask / 重绘字段；蒙版重绘属于 `canvas-node/edit-tool/inpainting`（模型 `q2-fast` 等，与 NB3 无关）。
+
+附注：`POST /seko-api/seko-canvas/v1/canvas`（用户主动建画布）body 形状实测为
+`{bizId:"",filePath:"",imageModel:"",nodeType:"IMAGE",prompt:"",storyId:"",visionRatioId:1}`（加密）→ `data.canvasId`；
+本服务仍只用已有画布（`canvasFor`）。
+
 ---
 
 ## 5. 模型与计费（stories/settings 解密值）
@@ -220,7 +263,7 @@ wasm 内部（Rust 编译，`aes-0.8.4` + `rsa-0.9.9` + `base64-0.22.1` + `num-b
 5. **多图不在 `nodeGenIds`**：`nodeGenIds:null`，结果在 `detail.generations[]`；每张 `genFileUrl` 各自的 uuid 目录。
 6. **缩略图 vs 原图**：`genFileUrl` 无 query 是原图；带 `x-oss-process=image/resize,w_600,h_600` 是缩略图。
 7. **生成耗时波动大**：16:9·1K 约 12~22s；1:1·1K 一次 53s ⇒ 轮询超时别设太短（本服务默认 120s）。
-8. **参考图 i2i 未打通**：`refNodeIds` 需要画布上已存在的图片节点（要走上上传/建节点链路，本次未取证）。
+8. **参考图不是直接传字节**：`refNodeIds` 只认画布上已有的 `IMAGE` 节点——必须先 `resource/oss/upload`（multipart，不加密）上传拿 `path`，再 `POST /v1/canvas-node` 建节点拿 `nodeId`（见 §4.4）。上传接口的响应是**明文** JSON（不在加密信封例外清单外，它本身就不带 `encrypt-key`）。
 9. **站点 wasm 更新**：`/wasm/version.json` 的 `filename` 带日期；换版本后必须重新核对 `wbg` 导入表与解密向量。
 10. **多图（count=2/4）节点级状态会「抢跑」**（2026-12-22 实测）：`node.genStatus` 已 `GENERATING_COMPLETED` 时，`generations[]` 里可能只有第 1 张完成（其余仍 `GENERATING`）。
     判终态必须看 `generations` 全部完成（且条数达到 count），只看 `node.genStatus` 会提前返回 1 张、少报扣分。
@@ -247,3 +290,6 @@ wasm 内部（Rust 编译，`aes-0.8.4` + `rsa-0.9.9` + `base64-0.22.1` + `num-b
 | 03:17 | 画布 UI 下单 SekoVideo 2.0 720P·5s | CDP 抓到 `multi-ref-video`（非 `gen-video`）；约数分钟后出片 1344×768·h264+aac·5.167s·扣 10 分 |
 | 03:25 | 修复：`detailTerminal` 等齐 generations + `TIMEOUT` 归失败；复测 n=2 → 2 张/2 分、n=4 → 4 张/4 分 | 通过 |
 | 03:26 | seko2api v0.2 `/v1/videos` 480P·5s | 46s 完成，864×480，`/content` 860KB mp4 |
+| 20:38 | 参考图链路取证：`/guodong-api/resource/oss/upload`（multipart）→ `POST /seko-api/seko-canvas/v1/canvas-node` → `refNodeIds` | 上传/建节点均成功，上传节点 `genType=IMAGE_UPLOAD` 不扣分 |
+| 20:40 | 单图参考（图生图）：柴犬海滩图 → 橘猫戴墨镜 | 15.7s，-1 分，构图保留 ✓ |
+| 20:43 | 多图参考（2 张）：柴犬图 + 抹茶拿铁图 → 同一场景 | 24.6s，-1 分，两元素均进入 ✓ |

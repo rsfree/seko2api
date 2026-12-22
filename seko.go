@@ -19,7 +19,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"strings"
 	"time"
@@ -218,6 +220,109 @@ func (s *Seko) ListCanvases(ctx context.Context, acc *Account) ([]string, error)
 		}
 	}
 	return out, nil
+}
+
+// ---- 参考图：上传 OSS + 建画布节点 ----
+
+// UploadImage 把参考图字节上传到 Seko OSS（multipart/form-data，字段 file），返回可用于建节点的 filePath。
+//
+// 实测（2026-12-22）：POST /guodong-api/resource/oss/upload → {"code":200,"data":{"path":"STS/seko/prod/...","url":"..."}}；
+// 该路径不走信封加密（请求/响应都没有 encrypt-key），但响应仍是 {code,msg,data} 信封。
+func (s *Seko) UploadImage(ctx context.Context, acc *Account, filename, contentType string, data []byte) (string, error) {
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	h := make(textproto.MIMEHeader)
+	h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="file"; filename="%s"`, strings.ReplaceAll(filename, `"`, "")))
+	h.Set("Content-Type", contentType)
+	part, err := mw.CreatePart(h)
+	if err != nil {
+		return "", err
+	}
+	if _, err := part.Write(data); err != nil {
+		return "", err
+	}
+	if err := mw.Close(); err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.Base+"/guodong-api/resource/oss/upload", &buf)
+	if err != nil {
+		return "", err
+	}
+	req.Header = s.headers(acc, "")
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("accept", "application/json, text/plain, */*")
+	hc := *s.HTTP
+	hc.Timeout = 90 * time.Second // 参考图最大 7 MiB，给上传留余量
+	resp, err := hc.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("upstream request: %w", err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", fmt.Errorf("read upstream response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", &UpstreamError{HTTPStatus: resp.StatusCode, Msg: "http status " + http.StatusText(resp.StatusCode)}
+	}
+	if ek := resp.Header.Get("encrypt-key"); ek != "" && len(raw) > 0 {
+		pt, derr := s.WC.Decrypt(string(raw), ek)
+		if derr != nil {
+			return "", fmt.Errorf("decrypt upstream response: %w", derr)
+		}
+		raw = []byte(pt)
+	}
+	var env struct {
+		Code int    `json:"code"`
+		Msg  string `json:"msg"`
+		Data struct {
+			Path string `json:"path"`
+			URL  string `json:"url"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return "", &UpstreamError{HTTPStatus: 200, Msg: "unexpected upload payload"}
+	}
+	if env.Code != 200 {
+		return "", &UpstreamError{HTTPStatus: 200, BizCode: env.Code, Msg: env.Msg}
+	}
+	if env.Data.Path == "" {
+		return "", &UpstreamError{HTTPStatus: 200, Msg: "upload returned no path"}
+	}
+	return env.Data.Path, nil
+}
+
+// CreateRefNode 在画布上建一个 IMAGE 节点（内容为已上传的 OSS 文件），返回 nodeId。
+//
+// 与前端「上传图片到画布」同一条链路（POST /seko-api/seko-canvas/v1/canvas-node，
+// fileSource=USER_UPLOAD、nodeType=IMAGE）；节点 genType=IMAGE_UPLOAD，不扣积分。
+// 拿到的 nodeId 就是 gen-image 的 refNodeIds 元素。
+func (s *Seko) CreateRefNode(ctx context.Context, acc *Account, canvasID, filePath string) (string, error) {
+	payload := map[string]any{
+		"bizId":         "",
+		"canvasId":      canvasID,
+		"filePath":      filePath,
+		"fileSource":    "USER_UPLOAD",
+		"nodeType":      "IMAGE",
+		"storyId":       "",
+		"refNodeIds":    []string{},
+		"prompt":        "",
+		"visionRatioId": 1,
+	}
+	data, err := s.do(ctx, acc, http.MethodPost, "/seko-api/seko-canvas/v1/canvas-node", payload)
+	if err != nil {
+		return "", err
+	}
+	var out struct {
+		NodeID string `json:"nodeId"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return "", err
+	}
+	if out.NodeID == "" {
+		return "", &UpstreamError{HTTPStatus: 200, Msg: "canvas-node returned no nodeId"}
+	}
+	return out.NodeID, nil
 }
 
 // ---- 生图 ----

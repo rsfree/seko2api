@@ -64,6 +64,7 @@ type imageGenRecord struct {
 	TS            int64   `json:"ts"`
 	Model         string  `json:"model"`
 	Account       string  `json:"account"`
+	Refs          int     `json:"refs,omitempty"` // 参考图张数（0 = 纯文生图）
 	Count         int     `json:"count"`
 	Size          string  `json:"size,omitempty"`
 	SizeRequested string  `json:"size_requested,omitempty"`

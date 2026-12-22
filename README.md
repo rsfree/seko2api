@@ -9,7 +9,7 @@
 - 单二进制、无浏览器运行时：请求/响应的混合加密直接用 [wazero](https://wazero.io) 跑站点自己的 wasm（见 `crypto.go`）
 - 纯 HTTP 调上游：提交（`gen-image` / `multi-ref-video`）→ 轮询节点 `detail` → 取 `genFileUrl`
 - 一个账号一条登录态（Bearer + userId + clientid），可配多个账号轮询
-- **管理面板（v0.6）**：`GET /panel` 单文件控制台（账号池 / 生成调试 / 任务与产物 / 总览 / 用量与成本 / 错误与日志 / 模型与档位 / 运行配置），数据来自公开只读端点 `/v1/stats`、`/admin/config`、`/admin/logs`、`/admin/errors`（凭据脱敏，见 §9）
+- **管理面板（v0.5.3）**：`GET /panel` 单文件控制台（账号池 / 生成调试 / 任务与产物 / 总览 / 用量与成本 / 错误与日志 / 模型与档位 / 运行配置），数据来自公开只读端点 `/v1/stats`、`/admin/config`、`/admin/logs`、`/admin/errors`（凭据脱敏，见 §9）
 - 未支持的能力（图生图 `image`/`mask`、水印、视频参考图、付费分辨率…）**显式 400**，不静默丢参数
 
 > 本项目与商汤科技无关，非官方、未获授权，仅用于本人授权账号的协议互操作与个人学习。
@@ -106,7 +106,8 @@ curl http://127.0.0.1:8790/api/v3/contents/generations/tasks/cgt-20261222080000-
 | `size` | string | `1:1 · 1K` | 见 §2.2 |
 | `n` | int | 1 | 只收 `1 / 2 / 4`（NB3 的 `supportGenerationLimits`），其它 → 400。**返回 `n` 张、扣 `n` 份积分**（v0.2 修复：此前只返回先完成的那一张） |
 | `response_format` | string | `url` | `url` 或 `b64_json`；其它值按 `url` 处理 |
-| `image` / `mask` | any | — | **v0.1 不支持**：非空即 400（文生图专用） |
+| `image` | string \| string[] | — | **参考图（v0.5.4）**：图生图 / 多图生图。1 ~ 14 项，每项为 `data:image/<jpeg\|png\|webp>;base64,...`、`http(s)://` URL 或裸 base64；JPEG / PNG / WebP，单张 ≤ 7 MiB。单张 = 图生图，数组多张 = 多图参考（顺序即参考顺序） |
+| `mask` | any | — | **不支持**：非空即 400（NB3 的 `gen-image` 没有 mask 参数） |
 | `watermark` | bool | false | `true` → 400（NB3 产物本身无水印） |
 | `sequential_image_generation` | string | — | 不支持，非空即 400 |
 | `aspect_ratio` / `ratio` | string | — | vendor extra：比例（同 `size` 的比例 token，覆盖 `size` 里的比例） |
@@ -114,6 +115,15 @@ curl http://127.0.0.1:8790/api/v3/contents/generations/tasks/cgt-20261222080000-
 | `background` | string | `auto` | `auto` / `opaque`(保留背景) / `transparent`(透明背景) → 站点的 `backgroundType=1/2/3`。⚠️ 实测 `transparent` 会被上游判 `TIMEOUT`（约 5 分钟，扣 1 分不退，见 §6） |
 
 未知字段忽略（不转发）。`mask` 三档处理里本渠道落在第三档：**拒绝**（明确 400，不假装支持）。
+
+**参考图（`image`）链路**（v0.5.4，2026-12-22 实测）：
+
+- 站点 NB3 的 `gen-image` 不接收图片字节，只认画布上的 `refNodeIds`。服务端对每张参考图依次做：
+  `POST /guodong-api/resource/oss/upload`（multipart 字段 `file`）→ `POST /seko-api/seko-canvas/v1/canvas-node`（`fileSource=USER_UPLOAD`、`nodeType=IMAGE`，节点 `genType=IMAGE_UPLOAD`，不扣积分）→ 把返回的 `nodeId` 填进 `refNodeIds`。
+- 与文生图**同价**：实测 1K·16:9 单图参考、双图参考均扣 1 分（`generations[].deductPoints=1`）。
+- 请求体上限 24 MiB（`data URL` 内联时受此限制；nginx 侧 `client_max_body_size 32m`）。
+- 外链 URL 走 SSRF 守卫（DNS 解析后只允许公网 IP 直连）；非 200、非图片、超 7 MiB 均 400。
+- 每次请求会在账号画布上留下「参考图节点 + 生成节点」（`IMAGE_UPLOAD` 节点不扣积分，画布会累积，属预期）。
 
 响应字段：
 
@@ -330,6 +340,7 @@ go test ./...     # ~4s：图片 size/别名/积分表/多图终态 + 真实加�
                   #      + 方舟协议面（校验 50+ 用例 / 后缀剥离 / 状态归一 / 白名单 / 假上游全链路 / 持久化 / 回调 / SSRF）
                   #      + 产物转存（签名 URL / 落盘校验 / Range / 失败重试上限 / 删除清理）+ usage.points
                   #      + 管理面板（/panel 路由与重定向 / 响应脱敏 / 统计聚合 / 请求日志中间件 / 余额刷新节流）
+                  #      + 参考图（image 字段解析 / 单图与多图参考全链路 / 外链 SSRF 守卫 / 上游失败映射 / 请求体超限）
 ```
 
 方舟协议面测试**全部零计费**（假 Seko 上游 + 合成时间，见 `docs/ark-protocol.md` §7）；响应样本已过 `video-adapter` 的 JSON Schema。
@@ -354,7 +365,8 @@ go test ./...     # ~4s：图片 size/别名/积分表/多图终态 + 真实加�
 | 视频 · 首帧 / 首尾帧 / 视频编辑 / 视频延长 | ❌ 未实现：`gen-video` 请求体仅静态还原（见 `docs/upstream/seko-video-api.md` §5），需先打通「图片→画布节点」 |
 | 视频 · 参考图（图生视频 / 多参） | ❌ 未取证：`referenceNodes[]` 需要先上传素材并拿到 `nodeId`；现在显式 400 |
 | 视频 · 1080p / 2k | ❌ 需付费会员（`minMembershipLevel=BASIC`），当前账号 FREE，接口 400 |
-| 图生图（`image` / `mask`） | ❌ 未取证：`refNodeIds` 需先把图片变成画布节点（OSS 上传 / 建节点链路未逆向）；现在显式 400 |
+| 图生图 / 多图生图（`image`） | ✅ v0.5.4：上传 OSS → 建画布节点 → `refNodeIds`；最多 14 张（`maxReferenceCount`），JPEG / PNG / WebP，单张 ≤ 7 MiB，支持 data URL / http(s) URL / 裸 base64 |
+| `mask`（蒙版重绘） | ❌ NB3 `gen-image` 没有 mask 参数（重绘是另一个 edit-tool 模型）；显式 400 |
 | `background=transparent` | ⚠️ 上游不稳定：实测 3:4·1K 透明背景被上游判 `TIMEOUT` 且扣 1 分；`opaque` / `auto` 正常 |
 | 视频任务表（`/v1/videos`） | ⚠️ 内存态（重启丢列表）；`id` 即上游 `nodeId`，记录本身在上游保留 |
 | 方舟协议面（`/api/v3/…`） | ✅ 创建/查询/列表/DELETE/回调/dry-run；任务持久化（文件）、凭证绑定、六态归一、错误信封 |
@@ -363,7 +375,7 @@ go test ./...     # ~4s：图片 size/别名/积分表/多图终态 + 真实加�
 | 方舟面 · `usage` | ✅ v0.4 `points`（上游实扣）＋ v0.5 `completion_tokens`/`total_tokens`（方舟公式估算，`estimated:true`）；❌ 不做积分↔token 汇率换算 |
 | 方舟面 · 产物文件清理 | ❌ 未做自动清理（`DELETE` 任务会删文件；其余按记录保留策略人工清） |
 | 方舟面 · 记录清理 | ❌ 未做自动 prune |
-| 多账号 / 积分轮换 / 管理面板 | 多账号轮询已支持；管理面板 `https://seko.1task.cn/panel`（v0.6，公开只读、凭据脱敏，8 个视图）；签到、积分自动对账未做 |
+| 多账号 / 积分轮换 / 管理面板 | 多账号轮询已支持；管理面板 `https://seko.1task.cn/panel`（v0.5.3，公开只读、凭据脱敏，8 个视图）；签到、积分自动对账未做 |
 | 促销到期 | `promoEndAt = 2026-12-22 23:59:59 (+08)`，过期后 `PointsFor` 自动回原价（1K=4/2K=5/4K=10），`usage.points` 以上游 `deductPoints` 为准 |
 | 部署 | 已上线 `ai-prod`（`154.40.45.22`，容器回环 `127.0.0.1:39087`）：**https://seko.1task.cn** · 面板 **https://seko.1task.cn/panel**（宝塔 nginx + Let's Encrypt，部署声明见 `deploy/ai-prod/`） |
 
@@ -385,6 +397,8 @@ artifact.go      产物转存：抓上游 mp4、校验、原子落盘、签名 c
 panel.go       管理面板后端：/panel 页面 + /v1/stats、/admin/* 只读数据端点 + 请求日志中间件 + 积分缓存
 panel.html     管理面板前端（单文件，go:embed；零外部依赖）
 panel_test.go  面板零计费测试（路由 / 脱敏 / 聚合 / 日志中间件 / 刷新节流）
+ref.go         参考图（图生图 / 多图生图）：image 字段解析、外链下载（SSRF 守卫）、上传 OSS + 建画布节点
+ref_test.go    参考图零计费测试（解析 / 单图多图全链路 / 坏输入 / 上游失败 / 超限）
 api.go         HTTP handler：/v1/images/generations、/v1/models、/healthz、错误映射、图片尺寸探测
 errors.go      方舟错误信封
 assets/seko_wasm_20260909123627_bg.wasm   站点 wasm（sha256 3392ea1d…76cfb，137,513 B）
@@ -421,7 +435,7 @@ docs/ark-protocol.md                      方舟协议面：映射 / 降级矩�
 | 分组 | 视图 | 内容 |
 |---|---|---|
 | 运营 | 账号池 `#accounts` | 账号（user_id / clientid 掩码、JWT 昵称与长度）、画布配置、积分余额（缓存 60s、点击刷新）、并发占用、异常提示条 |
-| 运营 | 生成调试 `#generate` | 浏览器**直接带 API Key** 调 `/v1/images/generations`（同步）或 `/v1/videos`（异步：提交 → 查询 → 下载），展示请求与响应；密钥只存本浏览器（可选 localStorage），不经过面板接口 |
+| 运营 | 生成调试 `#generate` | 浏览器**直接带 API Key** 调 `/v1/images/generations`（同步；可选参考图：文件多选 → data URL 或粘贴 URL，走图生图 / 多图生图）或 `/v1/videos`（异步：提交 → 查询 → 下载），展示请求与响应；密钥只存本浏览器（可选 localStorage），不经过面板接口 |
 | 运营 | 任务与产物 `#tasks` | 方舟协议面（持久化）+ `/v1/videos`（内存）最近 100 条任务、积分（实扣/预估）、详情弹窗；转存视频与本次进程内生图产物画廊 |
 | 观测 | 总览 `#overview` | 积分合计、任务状态、按模型用量、系统状态（版本、运行时长、配置摘要、促销窗口） |
 | 观测 | 用量与成本 `#usage` | 实扣/预估积分、图片生成次数、估算 token；成本矩阵（来源 × 模型 × 档位）、同步生图记录、计费口径说明 |

@@ -12,6 +12,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -27,6 +28,14 @@ import (
 
 // ---- 假 Seko 上游 ----
 
+// fakeUpload 记录一次参考图上传（/guodong-api/resource/oss/upload）。
+type fakeUpload struct {
+	Filename    string
+	ContentType string
+	Size        int
+	Data        []byte
+}
+
 type fakeSeko struct {
 	t   *testing.T
 	srv *httptest.Server
@@ -40,12 +49,23 @@ type fakeSeko struct {
 	checkOK      bool
 	pointsTotal  float64
 	pointsUsed   float64
+
+	// 参考图/生图相关假响应
+	uploads      []fakeUpload
+	nodeSeq      int
+	genImageCode int
+	genImageRes  string
+	uploadCode   int
+	uploadBody   string
+	nodeCode     int
+	nodeBody     string
 }
 
 func newFakeSeko(t *testing.T) *fakeSeko {
 	t.Helper()
-	f := &fakeSeko{t: t, genVideoCode: 200, detailCode: 200, checkOK: true, pointsTotal: 110}
+	f := &fakeSeko{t: t, genVideoCode: 200, detailCode: 200, checkOK: true, pointsTotal: 110, genImageCode: 200, uploadCode: 200, nodeCode: 200}
 	f.genVideoRes = `{"code":200,"msg":"操作成功","data":{"nodeId":"node-1","nodeGenId":"gen-1","nodeGenIds":null}}`
+	f.genImageRes = `{"code":200,"msg":"操作成功","data":{"nodeId":"node-img-1","nodeGenId":"gi-1","nodeGenIds":null}}`
 	f.setDetail("GENERATING", "", 0)
 
 	mux := http.NewServeMux()
@@ -64,6 +84,59 @@ func newFakeSeko(t *testing.T) *fakeSeko {
 		f.mu.Unlock()
 		b, _ := json.Marshal(map[string]any{"code": 200, "msg": "操作成功", "data": map[string]any{"total": total, "usedTotal": used}})
 		_, _ = w.Write(b)
+	})
+	mux.HandleFunc("/guodong-api/resource/oss/upload", func(w http.ResponseWriter, r *http.Request) {
+		f.record(r)
+		file, hdr, err := r.FormFile("file")
+		if err != nil {
+			http.Error(w, "missing file field", http.StatusBadRequest)
+			return
+		}
+		data, _ := io.ReadAll(file)
+		_ = file.Close()
+		f.mu.Lock()
+		f.uploads = append(f.uploads, fakeUpload{Filename: hdr.Filename, ContentType: hdr.Header.Get("Content-Type"), Size: len(data), Data: data})
+		n := len(f.uploads)
+		code, body := f.uploadCode, f.uploadBody
+		f.mu.Unlock()
+		if code != 200 || body != "" {
+			w.WriteHeader(code)
+			_, _ = w.Write([]byte(body))
+			return
+		}
+		b, _ := json.Marshal(map[string]any{"code": 200, "msg": "操作成功", "data": map[string]any{
+			"path": fmt.Sprintf("STS/ref/%d-%s", n, hdr.Filename),
+			"url":  "https://oss.example/" + hdr.Filename,
+		}})
+		_, _ = w.Write(b)
+	})
+	mux.HandleFunc("/seko-api/seko-canvas/v1/canvas-node", func(w http.ResponseWriter, r *http.Request) {
+		f.record(r)
+		_, _ = io.Copy(io.Discard, r.Body)
+		f.mu.Lock()
+		f.nodeSeq++
+		seq := f.nodeSeq
+		code, body := f.nodeCode, f.nodeBody
+		f.mu.Unlock()
+		if code != 200 || body != "" {
+			w.WriteHeader(code)
+			_, _ = w.Write([]byte(body))
+			return
+		}
+		b, _ := json.Marshal(map[string]any{"code": 200, "msg": "操作成功", "data": map[string]any{
+			"nodeId": fmt.Sprintf("node-ref-%d", seq), "nodeGenId": fmt.Sprintf("gen-ref-%d", seq), "nodeGenIds": nil,
+		}})
+		_, _ = w.Write(b)
+	})
+	mux.HandleFunc("/seko-api/seko-canvas/v1/canvas-node/gen-image", func(w http.ResponseWriter, r *http.Request) {
+		f.record(r)
+		_, _ = io.Copy(io.Discard, r.Body)
+		f.mu.Lock()
+		code, body := f.genImageCode, f.genImageRes
+		f.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(code)
+		_, _ = w.Write([]byte(body))
 	})
 	mux.HandleFunc("/seko-api/seko-canvas/v1/canvas", func(w http.ResponseWriter, r *http.Request) {
 		f.record(r)
@@ -149,6 +222,43 @@ func (f *fakeSeko) setGenVideo(code int, body string) {
 	f.mu.Lock()
 	f.genVideoCode, f.genVideoRes = code, body
 	f.mu.Unlock()
+}
+
+// callCount 统计完全相等的调用（method + " " + path）。
+func (f *fakeSeko) callCount(method, path string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, c := range f.calls {
+		if c == method+" "+path {
+			n++
+		}
+	}
+	return n
+}
+
+func (f *fakeSeko) setGenImage(code int, body string) {
+	f.mu.Lock()
+	f.genImageCode, f.genImageRes = code, body
+	f.mu.Unlock()
+}
+
+func (f *fakeSeko) setUploadResponse(code int, body string) {
+	f.mu.Lock()
+	f.uploadCode, f.uploadBody = code, body
+	f.mu.Unlock()
+}
+
+func (f *fakeSeko) setNodeCreateResponse(code int, body string) {
+	f.mu.Lock()
+	f.nodeCode, f.nodeBody = code, body
+	f.mu.Unlock()
+}
+
+func (f *fakeSeko) uploadsCopy() []fakeUpload {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]fakeUpload(nil), f.uploads...)
 }
 
 func (f *fakeSeko) setPoints(total, used float64) {

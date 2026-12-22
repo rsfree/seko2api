@@ -53,8 +53,11 @@ type Service struct {
 	artifactMu   sync.Mutex
 	artifactBusy map[string]bool
 
-	// 管理面板（v0.6）：请求日志环 / 生图记录 / 积分缓存（见 panel.go）。
+	// 管理面板（v0.5.3）：请求日志环 / 生图记录 / 积分缓存（见 panel.go）。
 	panel *panelState
+
+	// 参考图外链下载：SSRF 守卫客户端（只允许公网地址，见 ref.go）。
+	refHTTP *http.Client
 }
 
 func NewService(cfg *Config, sk *Seko) (*Service, error) {
@@ -74,6 +77,15 @@ func NewService(cfg *Config, sk *Seko) (*Service, error) {
 
 		artifactBusy: map[string]bool{},
 		panel:        newPanelState(),
+		refHTTP: &http.Client{
+			Timeout: 45 * time.Second,
+			Transport: &http.Transport{
+				Proxy:                 nil, // 直连，避免代理绕过 SSRF 守卫
+				DialContext:           arkGuardedDialContext,
+				TLSHandshakeTimeout:   10 * time.Second,
+				ResponseHeaderTimeout: 15 * time.Second,
+			},
+		},
 		artifactHTTP: &http.Client{Transport: &http.Transport{
 			Proxy:                 http.ProxyFromEnvironment,
 			TLSHandshakeTimeout:   10 * time.Second,
@@ -236,11 +248,20 @@ func rawEmpty(raw json.RawMessage) bool {
 	return s == "" || s == "null" || s == "[]" || s == `""`
 }
 
+// maxImageGenBodyBytes 生图请求体上限（参考图以 data URL 内联时最大 14 × 7 MiB base64；nginx 侧 client_max_body_size 32m 兜底）。
+const maxImageGenBodyBytes = 24 << 20
+
 func (svc *Service) handleImagesGenerations(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	r.Body = http.MaxBytesReader(w, r.Body, maxImageGenBodyBytes)
 	var req imageGenRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			writeAPIError(w, &apiError{Status: http.StatusRequestEntityTooLarge, Code: codeInvalidParameter,
+				Message: fmt.Sprintf("request body too large (limit %d MiB)", maxImageGenBodyBytes>>20)})
+			return
+		}
 		writeAPIError(w, errInvalid("request body must be a JSON object"))
 		return
 	}
@@ -256,9 +277,15 @@ func (svc *Service) handleImagesGenerations(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	// 不支持的能力：显式 400，不静默丢。
-	if !rawEmpty(req.Image) || !rawEmpty(req.Mask) {
-		writeAPIError(w, errInvalid("image editing (image / mask) is not supported yet: this model channel is text-to-image only"))
+	// 参考图（图生图 / 多图生图）：image 字段解析为 data URL / http(s) URL / 裸 base64 列表（见 ref.go）。
+	refInputs, err := parseRefImages(req.Image, model)
+	if err != nil {
+		writeAPIError(w, errInvalid("%s", err.Error()))
+		return
+	}
+	// mask 仍不支持：NB3 的 gen-image 没有 mask 参数（重绘走的是另一个 edit-tool 模型），显式 400 不静默丢。
+	if !rawEmpty(req.Mask) {
+		writeAPIError(w, errInvalid("mask is not supported by %s: reference images are passed via the image field instead", model.Name))
 		return
 	}
 	if !rawEmpty(req.SequentialImageGeneration) {
@@ -344,12 +371,33 @@ func (svc *Service) handleImagesGenerations(w http.ResponseWriter, r *http.Reque
 		log.Printf("points check failed account=%s err=%v (continuing)", acc.Name, err)
 	}
 
+	// 参考图物化：上传 OSS → 建画布节点 → 得到 refNodeIds（单张=图生图，多张=多图参考）。
+	refNodeIDs, err := svc.materializeRefNodes(ctx, acc, canvasID, refInputs)
+	if err != nil {
+		var re *refImageError
+		if errors.As(err, &re) {
+			writeAPIError(w, errInvalid("%s", re.msg))
+			return
+		}
+		var ue *refUpstreamError
+		if errors.As(err, &ue) {
+			log.Printf("ref materialize failed stage=%q account=%s err=%v", ue.stage, acc.Name, ue.err)
+			writeAPIError(w, svc.mapUpstreamErr(ue.err, ue.stage))
+			return
+		}
+		writeAPIError(w, svc.mapUpstreamErr(err, "prepare reference images"))
+		return
+	}
+	if refNodeIDs == nil {
+		refNodeIDs = []string{}
+	}
+
 	genReq := GenImageReq{
 		Prompt:         prompt,
 		CanvasID:       canvasID,
 		VisionRatioID:  plan.Ratio.ID,
 		ImageModel:     model.Upstream,
-		RefNodeIDs:     []string{},
+		RefNodeIDs:     refNodeIDs,
 		ResolutionType: plan.Res.Type,
 		Count:          count,
 	}
@@ -363,8 +411,8 @@ func (svc *Service) handleImagesGenerations(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	nodeID := sub.NodeID
-	log.Printf("gen submitted model=%s size=%s ratio=%s/%s n=%d bg=%d account=%s node=%s",
-		model.Name, req.Size, plan.Ratio.Name, plan.Res.Name, count, bgType, acc.Name, nodeID)
+	log.Printf("gen submitted model=%s size=%s ratio=%s/%s n=%d bg=%d refs=%d account=%s node=%s",
+		model.Name, req.Size, plan.Ratio.Name, plan.Res.Name, count, bgType, len(refNodeIDs), acc.Name, nodeID)
 
 	detail, err := svc.pollNode(ctx, acc, nodeID, count)
 	if err != nil {
@@ -457,6 +505,7 @@ func (svc *Service) handleImagesGenerations(w http.ResponseWriter, r *http.Reque
 			TS:            time.Now().Unix(),
 			Model:         model.Name,
 			Account:       acc.Name,
+			Refs:          len(refInputs),
 			Count:         len(data),
 			Size:          resp.Size,
 			SizeRequested: resp.SizeRequested,
@@ -631,14 +680,21 @@ func (svc *Service) download(ctx context.Context, u string) ([]byte, error) {
 	return b, nil
 }
 
-// probeDims 只读文件头拿宽高（Range 取前 64KiB；服务端忽略 Range 时也只读前 64KiB 就断开）。
+// dimsProbeBytes 是 probeDims 读取的文件头窗口。
+//
+// 不能只取 64KiB：上游产物 JPEG 带 C2PA 清单（APP11/JUMBF 段），清单随参考图数量增长——
+// 实测无参考 ~16KB、单图参考 ~44KB、双图参考 65KB+37KB≈102KB ⇒ SOF 帧头落在 64KiB 之后，
+// 只读 64KiB 会解析不到宽高（响应里 size/size_applied 缺失）。2MiB 足以覆盖 14 张参考图的清单。
+const dimsProbeBytes = 2 << 20
+
+// probeDims 只读文件头拿宽高（Range 取前 dimsProbeBytes；服务端忽略 Range 时也只读这么多就断开）。
 func (svc *Service) probeDims(ctx context.Context, u string) (int, int, bool) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return 0, 0, false
 	}
 	req.Header.Set("user-agent", browserUA)
-	req.Header.Set("Range", "bytes=0-65535")
+	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", dimsProbeBytes-1))
 	resp, err := svc.dl.Do(req)
 	if err != nil {
 		return 0, 0, false
@@ -647,7 +703,7 @@ func (svc *Service) probeDims(ctx context.Context, u string) (int, int, bool) {
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 		return 0, 0, false
 	}
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, dimsProbeBytes))
 	return imageDims(b)
 }
 

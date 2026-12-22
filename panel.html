@@ -350,7 +350,7 @@ ul.notes code { font-size:11.5px; background:var(--surface-2); padding:1px 5px; 
 
     <!-- ═════════════ 生成调试 ═════════════ -->
     <section class="view" id="view-generate" hidden>
-      <div class="warn-box">真实计费：图片按张扣积分（<code>seko-nb3</code> 促销期 1K=1 / 2K=2 / 4K=4），视频按秒扣积分（480p=1/秒、720p=2/秒）。下面的请求直接发往本服务 <code>/v1/*</code> 接口，使用你填写的 API Key，消耗对应账号的积分。</div>
+      <div class="warn-box">真实计费：图片按张扣积分（<code>seko-nb3</code> 促销期 1K=1 / 2K=2 / 4K=4；参考图与文生图同价，实测 1K 单图/双图均扣 1 分），视频按秒扣积分（480p=1/秒、720p=2/秒）。下面的请求直接发往本服务 <code>/v1/*</code> 接口，使用你填写的 API Key，消耗对应账号的积分。</div>
       <div class="grid2">
         <div class="box">
           <header><h3>提交生成</h3><span class="grow"></span><span class="note" id="genBalanceNote"></span></header>
@@ -377,6 +377,16 @@ ul.notes code { font-size:11.5px; background:var(--surface-2); padding:1px 5px; 
                     <option value="transparent">transparent（透明）</option>
                   </select>
                 </div>
+              </div>
+              <div class="fld-inline" style="margin-bottom:12px">
+                <label for="gRefFiles">参考图（可选 · 图生图 / 多图生图：最多 14 张 JPEG / PNG / WebP，单张 ≤ 7MB；不选 = 纯文生图）</label>
+                <div class="inline" style="flex-wrap:wrap">
+                  <input id="gRefFiles" type="file" accept="image/jpeg,image/png,image/webp" multiple style="flex:1;min-width:220px;padding:5px 8px">
+                  <button class="xs" id="gRefClear" type="button">清空参考图</button>
+                </div>
+                <input id="gRefUrls" placeholder="或粘贴图片 URL / data URL（多个用空格或换行分隔）" style="margin-top:6px">
+                <div class="note" id="gRefNote" style="margin-top:4px">未添加参考图 → 纯文生图</div>
+                <div id="gRefPreview" class="gallery" style="padding:8px 0 0;grid-template-columns:repeat(auto-fill,minmax(84px,1fr))"></div>
               </div>
             </div>
             <div id="genVideoBox" hidden>
@@ -513,8 +523,8 @@ ul.notes code { font-size:11.5px; background:var(--surface-2); padding:1px 5px; 
         <header><h3>同步生图记录 <span class="hint">进程内存最近 100 次；重启清空</span></h3><span class="grow"></span><span class="note" id="imgNote"></span></header>
         <div class="tbl-wrap">
           <table class="acc">
-            <thead><tr><th>时间</th><th>账号</th><th>模型</th><th>请求规格</th><th>实际尺寸</th><th>张数</th><th>扣分</th><th>耗时</th><th>Prompt</th></tr></thead>
-            <tbody id="imgBody"><tr><td colspan="9"><div class="empty">加载中…</div></td></tr></tbody>
+            <thead><tr><th>时间</th><th>账号</th><th>模型</th><th>参考图</th><th>请求规格</th><th>实际尺寸</th><th>张数</th><th>扣分</th><th>耗时</th><th>Prompt</th></tr></thead>
+            <tbody id="imgBody"><tr><td colspan="10"><div class="empty">加载中…</div></td></tr></tbody>
           </table>
         </div>
       </div>
@@ -722,6 +732,7 @@ const S = {
   stats: null, cfg: null, logs: [], errors: null,
   view: 'accounts', taskChip: 'all', taskQ: '', mediaChip: '', logChip: 'all', logQ: '',
   lastUpd: 0, online: false, lastVideoId: '',
+  genRefs: [], // 参考图：{name, dataUrl}
 };
 const TERMINAL = new Set(['succeeded', 'failed', 'expired', 'cancelled', 'completed']);
 function isTerminal(t){ return TERMINAL.has(t.status); }
@@ -924,6 +935,30 @@ function renderGenerate(){
   $('gPrompt').placeholder = type === 'image'
     ? 'a single red apple on a white ceramic plate, soft studio light'
     : 'a cat walking through a sunlit garden, cinematic slow motion';
+  renderRefPreview();
+}
+
+// ---- 参考图（图生图 / 多图生图）：文件 → data URL；也支持直接粘贴 URL ----
+function renderRefPreview(){
+  const box = $('gRefPreview');
+  const urls = $('gRefUrls').value.split(/[\s,]+/).map(s => s.trim()).filter(Boolean);
+  const n = S.genRefs.length + urls.length;
+  if (!n) { box.innerHTML = ''; $('gRefNote').textContent = '未添加参考图 → 纯文生图'; return; }
+  const bytes = S.genRefs.reduce((a, r) => a + Math.floor((r.dataUrl.length - r.dataUrl.indexOf(',') - 1) * 3 / 4), 0);
+  $('gRefNote').textContent = '参考图 ' + n + ' 张（文件 ' + S.genRefs.length + ' 张，约 ' + Math.max(1, Math.round(bytes / 1024)) + ' KB；URL ' + urls.length + ' 个）→ 提交后先上传为画布节点，再以 refNodeIds 走图生图/多图生图';
+  box.innerHTML = S.genRefs.map((r, i) =>
+    '<div class="thumb"><div class="ph" style="height:84px"><img src="' + esc(r.dataUrl) + '" alt="" style="height:84px"></div><div class="meta" style="padding:4px 6px"><b style="font-size:11px" title="' + esc(r.name) + '">' + esc(r.name) + '</b></div></div>'
+  ).join('') + urls.map((u, i) =>
+    '<div class="thumb"><div class="ph" style="height:84px;padding:6px;font-size:10.5px;word-break:break-all;text-align:center">' + esc(u.length > 48 ? u.slice(0, 48) + '…' : u) + '</div><div class="meta" style="padding:4px 6px"><b style="font-size:11px">URL ' + (i + 1) + '</b></div></div>'
+  ).join('');
+}
+async function readFileAsDataURL(file){
+  return await new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onload = () => resolve(fr.result);
+    fr.onerror = () => reject(fr.error);
+    fr.readAsDataURL(file);
+  });
 }
 
 function genKey(){
@@ -951,8 +986,17 @@ async function sendGenerate(){
     };
     const bg = $('gIBg').value;
     if (bg) payload.background = bg;
+    const refs = S.genRefs.map(r => r.dataUrl).concat(
+      $('gRefUrls').value.split(/[\s,]+/).map(s => s.trim()).filter(Boolean)
+    );
+    if (refs.length) {
+      const im = imgModel();
+      const max = (im && im.max_refs) || 14;
+      if (refs.length > max) { toast('参考图最多 ' + max + ' 张（当前 ' + refs.length + ' 张）', 'warn'); return; }
+      payload.image = refs;
+    }
     path = '/v1/images/generations';
-    display = '同步生成中…（约 12 ~ 55 秒）';
+    display = refs.length ? ('同步生成中…（图生图 ' + refs.length + ' 张参考图，约 15 ~ 60 秒）') : '同步生成中…（约 12 ~ 55 秒）';
   } else {
     payload = {
       model: $('gVModel').value,
@@ -964,7 +1008,17 @@ async function sendGenerate(){
     path = '/v1/videos';
     display = '提交中…';
   }
-  $('genReq').textContent = 'POST ' + path + '\nAuthorization: Bearer ' + maskKey(key) + '\nContent-Type: application/json\n\n' + JSON.stringify(payload, null, 2);
+  const shown = Object.assign({}, payload);
+  if (Array.isArray(shown.image)) {
+    shown.image = shown.image.map(x => {
+      if (typeof x === 'string' && x.startsWith('data:')) {
+        const i = x.indexOf(',');
+        return x.slice(0, i + 1) + '…（' + Math.max(1, Math.round((x.length - i - 1) * 3 / 4 / 1024)) + ' KB）';
+      }
+      return x;
+    });
+  }
+  $('genReq').textContent = 'POST ' + path + '\nAuthorization: Bearer ' + maskKey(key) + '\nContent-Type: application/json\n\n' + JSON.stringify(shown, null, 2);
   $('genOut').textContent = display;
   $('genPreview').innerHTML = '';
   $('genElapsed').textContent = '';
@@ -1196,6 +1250,7 @@ function renderUsage(){
     '<td class="num" style="font-size:12px">' + esc(fmtTime(r.ts)) + '</td>' +
     '<td>' + esc(r.account || '—') + '</td>' +
     '<td class="mono">' + esc(r.model) + '</td>' +
+    '<td>' + (r.refs ? tag(r.refs + ' 张', 'accent') : '—') + '</td>' +
     '<td class="num">' + esc(r.size_requested || '—') + '</td>' +
     '<td class="num">' + esc(r.size || '—') + (r.size_applied ? ' <span class="of">' + esc(r.size_applied) + '</span>' : '') + '</td>' +
     '<td class="num">' + fmtInt(r.count) + '</td>' +
@@ -1203,7 +1258,7 @@ function renderUsage(){
     '<td class="num">' + fmtDur((r.elapsed_ms || 0) / 1000) + '</td>' +
     '<td><div class="cell-sub" style="max-width:260px" title="' + esc(r.prompt || '') + '">' + esc(r.prompt || '—') + '</div></td>' +
     '</tr>'
-  ).join('') : '<tr><td colspan="9"><div class="empty">本次进程内还没有同步生图记录</div></td></tr>';
+  ).join('') : '<tr><td colspan="10"><div class="empty">本次进程内还没有同步生图记录</div></td></tr>';
 }
 
 // ── 错误与日志 ────────────────────────────────────────
@@ -1262,7 +1317,7 @@ function renderModels(){
     '<tr><td>支持比例</td><td>' + esc((m.ratios || []).join(' / ')) + '</td></tr>' +
     '<tr><td>支持张数（n）</td><td>' + esc((m.counts || []).join(' / ')) + '</td></tr>' +
     '<tr><td>Prompt 长度</td><td>' + m.prompt_min + ' ~ ' + m.prompt_max + ' 字符</td></tr>' +
-    '<tr><td>参考图上限（能力声明）</td><td>' + m.max_refs + '（当前渠道仅文生图，传 image / mask 会显式 400）</td></tr>' +
+    '<tr><td>参考图上限</td><td>' + m.max_refs + ' 张（<code>image</code> 字段：data URL / http(s) URL / 裸 base64，JPEG·PNG·WebP，单张 ≤ 7 MiB；单张 = 图生图，多张 = 多图生图；<code>mask</code> 不支持）</td></tr>' +
     '</table>' +
     '<div class="tbl-wrap" style="margin-top:10px"><table class="acc" style="min-width:0">' +
     '<thead><tr><th>档位</th><th>上游 type</th><th>促销价</th><th>原价</th><th>当前生效</th></tr></thead><tbody>' +
@@ -1399,6 +1454,25 @@ $('gKeyToggle').addEventListener('click', () => {
   k.type = show ? 'text' : 'password';
   $('gKeyToggle').textContent = show ? '隐藏' : '显示';
 });
+$('gRefFiles').addEventListener('change', async (ev) => {
+  const files = Array.from(ev.target.files || []);
+  ev.target.value = '';
+  const m = imgModel();
+  const max = (m && m.max_refs) || 14;
+  for (const f of files) {
+    if (!/^image\/(jpeg|png|webp)$/.test(f.type)) { toast('跳过 ' + f.name + '：仅支持 JPEG / PNG / WebP', 'warn'); continue; }
+    if (f.size > 7 * 1024 * 1024) { toast('跳过 ' + f.name + '：超过 7 MiB 上限', 'warn'); continue; }
+    const urlsN = $('gRefUrls').value.split(/[\s,]+/).filter(Boolean).length;
+    if (S.genRefs.length + urlsN >= max) { toast('最多 ' + max + ' 张参考图', 'warn'); break; }
+    try {
+      const dataUrl = await readFileAsDataURL(f);
+      S.genRefs.push({ name: f.name, dataUrl: dataUrl });
+    } catch (e) { toast('读取失败：' + f.name, 'bad'); }
+  }
+  renderRefPreview();
+});
+$('gRefUrls').addEventListener('input', renderRefPreview);
+$('gRefClear').addEventListener('click', () => { S.genRefs = []; $('gRefUrls').value = ''; renderRefPreview(); });
 $('gGo').addEventListener('click', sendGenerate);
 $('gPoll').addEventListener('click', pollVideo);
 $('gDownload').addEventListener('click', downloadVideo);

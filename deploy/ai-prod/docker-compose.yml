@@ -1,0 +1,38 @@
+# seko2api · ai-prod 部署声明
+#
+# 源（唯一真源）：github.com/rsfree/seko2api
+# 镜像：ghcr.io/rsfree/seko2api（CI release workflow 打 tag 时推 <版本> / latest / sha-<7位>；
+#   这里钉具体版本，回滚把 SEKO2API_IMAGE_TAG 改回旧版本即可）。
+#
+# 约定（与 loomy2api / xhx2api / runware2api 同规）：
+#   - 端口只绑回环 127.0.0.1:39087（公网入口一律 nginx + seko.1task.cn）。
+#   - 配置目录挂载 ./conf:/config（Dockerfile ENTRYPOINT 读 /config/config.json）。
+#   - 容器内监听 0.0.0.0:8790（由 SEKO2API_LISTEN 覆盖 config 里的 127.0.0.1）。
+#   - 任务库/产物落在 ./data:/data（config 里是相对路径 data/...，镜像 WORKDIR 为 /）。
+#   - 镜像基于 distroless nonroot（uid 65532）⇒ 宿主 ./conf ./data 须 chown 65532:65532。
+name: seko2api
+
+services:
+  seko2api:
+    image: ghcr.io/rsfree/seko2api:${SEKO2API_IMAGE_TAG:-0.5.1}
+    container_name: seko2api
+    restart: unless-stopped
+    user: "65532:65532"
+    environment:
+      TZ: Asia/Shanghai
+      SEKO2API_LISTEN: "0.0.0.0:8790"
+    ports:
+      # 仅回环；公网走 seko.1task.cn（见 nginx/）
+      - "127.0.0.1:39087:8790"
+    volumes:
+      - ./conf:/config:ro     # config.json（含 api_keys + 账号池 token；600，属主 65532）
+      - ./data:/data          # ark_tasks.json + artifacts/
+    tmpfs:
+      - /tmp:rw,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

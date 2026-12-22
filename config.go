@@ -38,6 +38,14 @@ type Config struct {
 	ArtifactBaseURL       string `json:"artifact_base_url"`        // 对外下载基址（如 https://seko.1task.cn）；空 = 按创建请求的 scheme+host
 	ArtifactFetchTimeoutS int    `json:"artifact_fetch_timeout_s"` // 单个产物抓取超时（秒，默认 120）
 	ArtifactMaxMB         int    `json:"artifact_max_mb"`          // 单个产物大小上限（MB，默认 512）
+	// 保留与清理（P1）：终态任务与其产物超过保留期即清理；任务库超出条数上限时从最旧的终态任务开始删。
+	TaskRetentionDays int `json:"task_retention_days"` // 保留天数（默认 7；<0 关闭自动清理）
+	TaskMaxCount      int `json:"task_max_count"`      // 任务上限条数（默认 2000；<0 关闭）
+	// 管理面板 Basic Auth："user:pass"；空 = 不鉴权（公网部署务必设置）。
+	PanelAuth string `json:"panel_auth,omitempty"`
+	// 限流（P1）：每把 API Key 每分钟请求数（令牌桶）；<0 关闭。等待账号槽位的请求上限；<0 关闭。
+	APIKeyRateLimitRPM int `json:"api_key_rate_limit_rpm"` // 默认 600
+	MaxWaitingRequests int `json:"max_waiting_requests"`   // 默认 32
 }
 
 func (c *Config) applyDefaults() {
@@ -71,6 +79,18 @@ func (c *Config) applyDefaults() {
 	if c.ArtifactMaxMB <= 0 {
 		c.ArtifactMaxMB = 512
 	}
+	if c.TaskRetentionDays == 0 {
+		c.TaskRetentionDays = 7
+	}
+	if c.TaskMaxCount == 0 {
+		c.TaskMaxCount = 2000
+	}
+	if c.APIKeyRateLimitRPM == 0 {
+		c.APIKeyRateLimitRPM = 600
+	}
+	if c.MaxWaitingRequests == 0 {
+		c.MaxWaitingRequests = 32
+	}
 }
 
 func (c *Config) PollInterval() time.Duration {
@@ -91,6 +111,14 @@ func (c *Config) ArtifactFetchTimeout() time.Duration {
 func (c *Config) ArtifactEnabled() bool { return c.ArtifactDir != "" && c.ArtifactDir != "-" }
 func (c *Config) ArtifactMaxBytes() int64 {
 	return int64(c.ArtifactMaxMB) << 20
+}
+
+// TaskRetention 返回保留时长；<=0 表示关闭自动清理。
+func (c *Config) TaskRetention() time.Duration {
+	if c.TaskRetentionDays <= 0 {
+		return 0
+	}
+	return time.Duration(c.TaskRetentionDays) * 24 * time.Hour
 }
 
 // LoadConfig 读取配置文件；文件不存在时允许完全靠环境变量启动。
@@ -126,6 +154,29 @@ func LoadConfig(path string) (*Config, error) {
 	if v := strings.TrimSpace(os.Getenv("SEKO2API_ARTIFACT_BASE_URL")); v != "" {
 		cfg.ArtifactBaseURL = v
 	}
+	if v := strings.TrimSpace(os.Getenv("SEKO2API_TASK_RETENTION_DAYS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.TaskRetentionDays = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("SEKO2API_TASK_MAX_COUNT")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.TaskMaxCount = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("SEKO2API_PANEL_AUTH")); v != "" {
+		cfg.PanelAuth = v
+	}
+	if v := strings.TrimSpace(os.Getenv("SEKO2API_API_KEY_RATE_LIMIT_RPM")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.APIKeyRateLimitRPM = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("SEKO2API_MAX_WAITING_REQUESTS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.MaxWaitingRequests = n
+		}
+	}
 	if tok := strings.TrimSpace(os.Getenv("SEKO2API_TOKEN")); tok != "" {
 		cfg.Accounts = append(cfg.Accounts, Account{
 			Name:     "env",
@@ -160,6 +211,12 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if m := FindModel(cfg.DefaultModel); m == nil {
 		return nil, fmt.Errorf("default_model %q is not a known model", cfg.DefaultModel)
+	}
+	if cfg.PanelAuth != "" {
+		u, pw, ok := strings.Cut(cfg.PanelAuth, ":")
+		if !ok || u == "" || pw == "" {
+			return nil, fmt.Errorf("panel_auth must be \"user:password\" (both non-empty)")
+		}
 	}
 	return cfg, nil
 }

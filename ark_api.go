@@ -34,12 +34,19 @@ import (
 
 // ---- 路由 / 鉴权 ----
 
-// arkAuth 是方舟面的鉴权中间件：失败也用方舟错误信封（401 AuthenticationError / Unauthorized）。
+// arkAuth 是方舟面的鉴权中间件：失败也用方舟错误信封（401 AuthenticationError / Unauthorized）；
+// 与 /v1/* 共用同一组按 API Key 的令牌桶（超限 429 RateLimitExceeded.EndpointRPMExceeded + Retry-After）。
 func (svc *Service) arkAuth(next func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		key := bearerKey(r)
-		if key == "" || !svc.authorizedKey(key) {
+		idx := svc.apiKeyIndex(key)
+		if idx < 0 {
 			writeArkError(w, &arkError{Status: http.StatusUnauthorized, Code: "AuthenticationError", Type: "Unauthorized", Message: "invalid or missing API key"})
+			return
+		}
+		if ok, retry := svc.allowKeyRequest(idx); !ok {
+			w.Header().Set("Retry-After", strconv.Itoa(retry))
+			writeArkError(w, &arkError{Status: http.StatusTooManyRequests, Code: "RateLimitExceeded.EndpointRPMExceeded", Type: "TooManyRequests", Message: "api key rate limit exceeded; retry later"})
 			return
 		}
 		next(w, r, svc.ark.Fingerprint(key))
@@ -127,7 +134,11 @@ func (svc *Service) handleArkCreate(w http.ResponseWriter, r *http.Request, keyF
 	acc, sem := svc.pickAccount()
 	setReqAccount(r, acc.Name)
 	ctx := r.Context()
-	if !acquireSlot(ctx, sem) {
+	if acquired, limited := svc.acquireAccountSlot(ctx, sem); limited {
+		w.Header().Set("Retry-After", "5")
+		writeArkError(w, &arkError{Status: http.StatusTooManyRequests, Code: "RateLimitExceeded.EndpointRPMExceeded", Type: "TooManyRequests", Message: "too many requests waiting for an account slot; retry later"})
+		return
+	} else if !acquired {
 		writeArkError(w, &arkError{Status: 504, Code: "RequestTimeout", Type: "RequestTimeout", Message: "request canceled while waiting for a free account slot"})
 		return
 	}

@@ -27,6 +27,13 @@ services:
       # 任务库与产物必须落在挂载卷 /data（bind: ./data）；覆盖 config 里的相对路径
       SEKO2API_TASK_STORE_PATH: "/data/ark_tasks.json"
       SEKO2API_ARTIFACT_DIR: "/data/artifacts"
+      # 管理面板 Basic Auth（"user:pass"）：值只写在宿主 .env（0600），不进仓库；空 = 不鉴权
+      SEKO2API_PANEL_AUTH: "${SEKO2API_PANEL_AUTH:-}"
+      # 保留期清理 / 限流 / 排队上限（P1，默认值；留空走代码默认：7 天 / 2000 条 / 600rpm / 32）
+      SEKO2API_TASK_RETENTION_DAYS: "${SEKO2API_TASK_RETENTION_DAYS:-7}"
+      SEKO2API_TASK_MAX_COUNT: "${SEKO2API_TASK_MAX_COUNT:-2000}"
+      SEKO2API_API_KEY_RATE_LIMIT_RPM: "${SEKO2API_API_KEY_RATE_LIMIT_RPM:-600}"
+      SEKO2API_MAX_WAITING_REQUESTS: "${SEKO2API_MAX_WAITING_REQUESTS:-32}"
     ports:
       # 仅回环；公网走 seko.1task.cn（见 nginx/）
       - "127.0.0.1:39087:8790"

@@ -55,17 +55,7 @@ func main() {
 	cancelCallbacks := svc.startBackground(ctx)
 	defer cancelCallbacks()
 
-	routes := svc.Routes()
-	srv := &http.Server{
-		Addr: cfg.Listen,
-		// HTTP 排空超时时，在途请求仍可能启动回调，等待期间不能让 jobs 提前归零。
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			svc.jobs.Add(1)
-			defer svc.jobs.Done()
-			routes.ServeHTTP(w, r)
-		}),
-		ReadHeaderTimeout: 10 * time.Second,
-	}
+	srv := newHTTPServer(cfg, svc)
 	go func() {
 		log.Printf("seko2api %s listening on %s (accounts=%d models=%d)", serviceVersion, cfg.Listen, len(cfg.Accounts), len(Models))
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -95,6 +85,26 @@ func main() {
 	log.Printf("bye")
 }
 
+// newHTTPServer 组装 HTTP 服务（独立函数便于测试超时配置）。
+//
+// 超时（P1）：ReadHeaderTimeout 10s / ReadTimeout 30s（慢速 body 不能长占连接）/ IdleTimeout 90s；
+// WriteTimeout 故意为 0——同步生图最长可到 generation_timeout_s（默认 420s）。
+func newHTTPServer(cfg *Config, svc *Service) *http.Server {
+	routes := svc.Routes()
+	return &http.Server{
+		Addr: cfg.Listen,
+		// HTTP 排空超时时，在途请求仍可能启动回调，等待期间不能让 jobs 提前归零。
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			svc.jobs.Add(1)
+			defer svc.jobs.Done()
+			routes.ServeHTTP(w, r)
+		}),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       90 * time.Second,
+	}
+}
+
 // 停止轮询和刷新时，在途 HTTP 请求仍可能产生终态回调，留到排空结束再取消。
 func (svc *Service) startBackground(ctx context.Context) context.CancelFunc {
 	if err := svc.ark.recoverCallbackClaims(); err != nil {
@@ -104,6 +114,8 @@ func (svc *Service) startBackground(ctx context.Context) context.CancelFunc {
 	callbackCtx, cancel := context.WithCancel(context.Background())
 	svc.callbackCtx = callbackCtx
 	svc.startArkWorker(ctx)
+	// 保留期清理：与 worker 是否开启无关；随 ctx 退出（不纳入 jobs.Wait，避免拖住排空）。
+	go svc.retentionLoop(ctx)
 	return cancel
 }
 

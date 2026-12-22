@@ -43,6 +43,29 @@ curl -s --noproxy '*' http://127.0.0.1:39087/healthz
 bash /opt/seko2api/nginx/apply-https.sh    # 幂等：DNS 预检 → ACME 签发 → 投 :443 → 矩阵断言
 ```
 
+## 面板鉴权（Basic Auth）
+
+`/panel`、`/`、`/v1/stats`、`/admin/*` 由 `SEKO2API_PANEL_AUTH=user:password` 保护（compose 从 `.env` 注入）。
+凭据只存在宿主 `/opt/seko2api/.env`（0600），不进仓库、不在文档/聊天里回显：
+
+```bash
+grep '^SEKO2API_PANEL_AUTH=' /opt/seko2api/.env      # 查看（user:pass）
+# 轮换：改 .env 里这一行 → docker compose up -d（只重建容器，不重新 pull）
+```
+
+未设置（空）时面板不鉴权——公网部署**必须**保留这一项。API 面（Bearer `sk-seko`）、`/healthz`、`/files/...`（capability URL）不受 Basic Auth 影响。
+
+## 保留期清理与限流（P1 默认值）
+
+| 配置 | 默认 | 说明 |
+|---|---|---|
+| `SEKO2API_TASK_RETENTION_DAYS` | 7 | 终态任务 + 转存产物保留天数；过期自动删除（启动扫一次 + 每 10 分钟）；孤儿 `.mp4` 同期限清理 |
+| `SEKO2API_TASK_MAX_COUNT` | 2000 | 任务库条数上限；超出从最旧终态任务开始删 |
+| `SEKO2API_API_KEY_RATE_LIMIT_RPM` | 600 | 每把 API Key 令牌桶（突发 60）；超限 429 + `Retry-After` |
+| `SEKO2API_MAX_WAITING_REQUESTS` | 32 | 等待账号槽位的请求上限；超出立即 429 + `Retry-After: 5` |
+
+负数 = 关闭对应开关。日志里 `retention: purged ...` 为清扫记录。
+
 ## 配置要点
 
 - `SEKO2API_LISTEN=0.0.0.0:8790` 由 compose 注入（覆盖 config 里的 `127.0.0.1`），宿主只暴露 `127.0.0.1:39087`。

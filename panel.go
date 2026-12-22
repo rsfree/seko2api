@@ -18,6 +18,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	_ "embed"
 	"encoding/base64"
 	"encoding/json"
@@ -281,6 +282,40 @@ func (svc *Service) pointsSnapshotFor(name string) pointsState {
 		return *st
 	}
 	return pointsState{}
+}
+
+// ---- 面板鉴权（P1：Basic Auth；仅当 config.panel_auth 非空时生效） ----
+
+const panelAuthRealm = "seko2api panel"
+
+// panelAuthOK：未配置 panel_auth → 放行（本地开发）；配置了 → 校验 Basic Auth（用户名/密码常数时间比较）。
+func (svc *Service) panelAuthOK(r *http.Request) bool {
+	want := svc.cfg.PanelAuth
+	if want == "" {
+		return true
+	}
+	user, pass, ok := r.BasicAuth()
+	if !ok {
+		return false
+	}
+	wantUser, wantPass, _ := strings.Cut(want, ":")
+	uOK := subtle.ConstantTimeCompare([]byte(user), []byte(wantUser)) == 1
+	pOK := subtle.ConstantTimeCompare([]byte(pass), []byte(wantPass)) == 1
+	return uOK && pOK
+}
+
+// panelAuth 保护 /panel、/、/v1/stats、/admin/*；未认证回 401 + WWW-Authenticate（浏览器弹登录框）。
+func (svc *Service) panelAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !svc.panelAuthOK(r) {
+			w.Header().Set("WWW-Authenticate", `Basic realm="`+panelAuthRealm+`", charset="UTF-8"`)
+			writePanelJSON(w, http.StatusUnauthorized, map[string]any{
+				"error": map[string]string{"code": codeAuth, "message": "panel authentication required"},
+			})
+			return
+		}
+		next(w, r)
+	}
 }
 
 // ---- 路由处理 ----
@@ -1091,6 +1126,11 @@ type panelConfigView struct {
 	ArtifactBaseURL         string `json:"artifact_base_url"`
 	ArtifactFetchTimeoutS   int    `json:"artifact_fetch_timeout_s"`
 	ArtifactMaxMB           int    `json:"artifact_max_mb"`
+	TaskRetentionDays       int    `json:"task_retention_days"`
+	TaskMaxCount            int    `json:"task_max_count"`
+	PanelAuthEnabled        bool   `json:"panel_auth_enabled"`
+	APIKeyRateLimitRPM      int    `json:"api_key_rate_limit_rpm"`
+	MaxWaitingRequests      int    `json:"max_waiting_requests"`
 	UptimeS                 int64  `json:"uptime_s"`
 	StartedAt               int64  `json:"started_at"`
 }
@@ -1118,6 +1158,11 @@ func (svc *Service) configView() panelConfigView {
 		ArtifactBaseURL:         cfg.ArtifactBaseURL,
 		ArtifactFetchTimeoutS:   cfg.ArtifactFetchTimeoutS,
 		ArtifactMaxMB:           cfg.ArtifactMaxMB,
+		TaskRetentionDays:       cfg.TaskRetentionDays,
+		TaskMaxCount:            cfg.TaskMaxCount,
+		PanelAuthEnabled:        cfg.PanelAuth != "",
+		APIKeyRateLimitRPM:      cfg.APIKeyRateLimitRPM,
+		MaxWaitingRequests:      cfg.MaxWaitingRequests,
 		UptimeS:                 int64(time.Since(start).Seconds()),
 		StartedAt:               start.Unix(),
 	}

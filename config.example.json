@@ -22,5 +22,10 @@
   "artifact_dir": "data/artifacts",
   "artifact_base_url": "",
   "artifact_fetch_timeout_s": 120,
-  "artifact_max_mb": 512
+  "artifact_max_mb": 512,
+  "task_retention_days": 7,
+  "task_max_count": 2000,
+  "panel_auth": "",
+  "api_key_rate_limit_rpm": 600,
+  "max_waiting_requests": 32
 }

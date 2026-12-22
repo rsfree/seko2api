@@ -26,6 +26,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -67,6 +68,11 @@ type Service struct {
 
 	// 参考图外链下载：SSRF 守卫客户端（只允许公网地址，见 ref.go）。
 	refHTTP *http.Client
+
+	// 限流（P1）：每把 API Key 一个令牌桶（与 api_keys 下标对齐；nil = 未开启）；
+	// acctWaiting 是当前正在等待账号槽位的请求数（上限 max_waiting_requests）。
+	apiLimiters []*tokenBucket
+	acctWaiting atomic.Int64
 }
 
 func NewService(cfg *Config, sk *Seko) (*Service, error) {
@@ -112,6 +118,12 @@ func NewService(cfg *Config, sk *Seko) (*Service, error) {
 	for i := range svc.acctSem {
 		svc.acctSem[i] = make(chan struct{}, cfg.MaxConcurrentPerAccount)
 	}
+	if cfg.APIKeyRateLimitRPM > 0 {
+		svc.apiLimiters = make([]*tokenBucket, len(cfg.APIKeys))
+		for i := range svc.apiLimiters {
+			svc.apiLimiters[i] = newTokenBucket(cfg.APIKeyRateLimitRPM)
+		}
+	}
 	return svc, nil
 }
 
@@ -133,16 +145,16 @@ func (svc *Service) Routes() http.Handler {
 	// 产物转存下载（capability URL：路径里的签名即凭证，不查 API Key）。
 	mux.HandleFunc("GET /files/{id}/{sig}/{name}", svc.handleArkFile)
 
-	// 管理面板（公开只读；凭据脱敏；详见 panel.go）。
-	mux.HandleFunc("GET /panel", svc.handlePanel)
-	mux.HandleFunc("GET /panel/{$}", svc.handlePanelSlash)
-	mux.HandleFunc("GET /{$}", svc.handleRootRedirect)
-	mux.HandleFunc("GET /v1/stats", svc.handlePanelStats)
-	mux.HandleFunc("GET /admin/config", svc.handleAdminConfig)
-	mux.HandleFunc("GET /admin/logs", svc.handleAdminLogs)
-	mux.HandleFunc("GET /admin/errors", svc.handleAdminErrors)
-	mux.HandleFunc("POST /admin/accounts/refresh", svc.handleAdminRefreshAccounts)
-	mux.HandleFunc("POST /admin/accounts/{name}/refresh", svc.handleAdminRefreshAccount)
+	// 管理面板 + 只读数据端点：配置了 panel_auth 时统一走 Basic Auth（P1）；凭据脱敏；详见 panel.go。
+	mux.HandleFunc("GET /panel", svc.panelAuth(svc.handlePanel))
+	mux.HandleFunc("GET /panel/{$}", svc.panelAuth(svc.handlePanelSlash))
+	mux.HandleFunc("GET /{$}", svc.panelAuth(svc.handleRootRedirect))
+	mux.HandleFunc("GET /v1/stats", svc.panelAuth(svc.handlePanelStats))
+	mux.HandleFunc("GET /admin/config", svc.panelAuth(svc.handleAdminConfig))
+	mux.HandleFunc("GET /admin/logs", svc.panelAuth(svc.handleAdminLogs))
+	mux.HandleFunc("GET /admin/errors", svc.panelAuth(svc.handleAdminErrors))
+	mux.HandleFunc("POST /admin/accounts/refresh", svc.panelAuth(svc.handleAdminRefreshAccounts))
+	mux.HandleFunc("POST /admin/accounts/{name}/refresh", svc.panelAuth(svc.handleAdminRefreshAccount))
 
 	return svc.withRequestLog(mux)
 }
@@ -159,27 +171,42 @@ func bearerKey(r *http.Request) string {
 	return strings.TrimSpace(h[len(p):])
 }
 
-// authorizedKey 校验 key 是否在 api_keys 白名单里（常数时间比较）。
-func (svc *Service) authorizedKey(key string) bool {
+// apiKeyIndex 返回 key 在 api_keys 白名单里的下标（常数时间比较）；未授权 -1。
+func (svc *Service) apiKeyIndex(key string) int {
 	if key == "" {
-		return false
+		return -1
 	}
-	for _, k := range svc.cfg.APIKeys {
+	for i, k := range svc.cfg.APIKeys {
 		if subtle.ConstantTimeCompare([]byte(k), []byte(key)) == 1 {
-			return true
+			return i
 		}
 	}
-	return false
+	return -1
 }
 
-func (svc *Service) authorized(r *http.Request) bool {
-	return svc.authorizedKey(bearerKey(r))
+// authorizedKey 校验 key 是否在 api_keys 白名单里（常数时间比较）。
+func (svc *Service) authorizedKey(key string) bool { return svc.apiKeyIndex(key) >= 0 }
+
+func (svc *Service) authorized(r *http.Request) bool { return svc.authorizedKey(bearerKey(r)) }
+
+// allowKeyRequest 消耗下标 idx 对应 API Key 的一个限流令牌；未开启限流时恒允许。
+func (svc *Service) allowKeyRequest(idx int) (bool, int) {
+	if idx < 0 || idx >= len(svc.apiLimiters) || svc.apiLimiters[idx] == nil {
+		return true, 0
+	}
+	return svc.apiLimiters[idx].allow(time.Now())
 }
 
 func (svc *Service) auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !svc.authorized(r) {
+		idx := svc.apiKeyIndex(bearerKey(r))
+		if idx < 0 {
 			writeAPIError(w, &apiError{Status: http.StatusUnauthorized, Code: codeAuth, Message: "invalid or missing API key"})
+			return
+		}
+		if ok, retry := svc.allowKeyRequest(idx); !ok {
+			w.Header().Set("Retry-After", strconv.Itoa(retry))
+			writeAPIError(w, &apiError{Status: http.StatusTooManyRequests, Code: codeRateLimit, Message: "api key rate limit exceeded, retry later"})
 			return
 		}
 		next(w, r)
@@ -390,11 +417,15 @@ func (svc *Service) handleImagesGenerations(w http.ResponseWriter, r *http.Reque
 		respFormat = "url" // 缺省/非法值统一按 url
 	}
 
-	// 账号与并发闸
+	// 账号与并发闸（排队超过 max_waiting_requests 直接 429）
 	acc, sem := svc.pickAccount()
 	setReqAccount(r, acc.Name)
 	ctx := r.Context()
-	if !acquireSlot(ctx, sem) {
+	if acquired, limited := svc.acquireAccountSlot(ctx, sem); limited {
+		w.Header().Set("Retry-After", "5")
+		writeAPIError(w, &apiError{Status: http.StatusTooManyRequests, Code: codeRateLimit, Message: "too many requests waiting for an account slot, retry later"})
+		return
+	} else if !acquired {
 		writeAPIError(w, &apiError{Status: http.StatusRequestTimeout, Code: codeTimeout, Message: "request canceled while waiting for a free account slot"})
 		return
 	}
@@ -585,6 +616,46 @@ func acquireSlot(ctx context.Context, sem chan struct{}) bool {
 		return true
 	case <-ctx.Done():
 		return false
+	}
+}
+
+// acquireAccountSlot 取账号并发槽：有界等待。
+//   - 槽位空闲：立即拿到（不进等待计数）；
+//   - 需要排队：先占一个等待名额（上限 max_waiting_requests，<0/0 = 不限）；占不到 → (false, limited=true)；
+//   - ctx 取消 → (false, false)，与旧语义一致。
+//
+// 返回 acquired / limited（limited=true 表示排队已满，应由调用方回 429 + Retry-After）。
+func (svc *Service) acquireAccountSlot(ctx context.Context, sem chan struct{}) (acquired, limited bool) {
+	if ctx.Err() != nil {
+		return false, false
+	}
+	// 快路径：不排队就不占等待名额。
+	select {
+	case sem <- struct{}{}:
+		if ctx.Err() != nil {
+			<-sem
+			return false, false
+		}
+		return true, false
+	default:
+	}
+	if !svc.enterAcctWait() {
+		return false, true
+	}
+	defer svc.acctWaiting.Add(-1)
+	return acquireSlot(ctx, sem), false
+}
+
+func (svc *Service) enterAcctWait() bool {
+	maxWait := int64(svc.cfg.MaxWaitingRequests)
+	for {
+		n := svc.acctWaiting.Load()
+		if maxWait > 0 && n >= maxWait {
+			return false
+		}
+		if svc.acctWaiting.CompareAndSwap(n, n+1) {
+			return true
+		}
 	}
 }
 

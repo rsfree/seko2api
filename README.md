@@ -9,7 +9,8 @@
 - 单二进制、无浏览器运行时：请求/响应的混合加密直接用 [wazero](https://wazero.io) 跑站点自己的 wasm（见 `crypto.go`）
 - 纯 HTTP 调上游：提交（`gen-image` / `multi-ref-video`）→ 轮询节点 `detail` → 取 `genFileUrl`
 - 一个账号一条登录态（Bearer + userId + clientid），可配多个账号轮询
-- **管理面板（v0.5.3）**：`GET /panel` 单文件控制台（账号池 / 生成调试 / 任务与产物 / 总览 / 用量与成本 / 错误与日志 / 模型与档位 / 运行配置），数据来自公开只读端点 `/v1/stats`、`/admin/config`、`/admin/logs`、`/admin/errors`（凭据脱敏，见 §9）
+- **管理面板（v0.5.3）**：`GET /panel` 单文件控制台（账号池 / 生成调试 / 任务与产物 / 总览 / 用量与成本 / 错误与日志 / 模型与档位 / 运行配置），数据来自 `/v1/stats`、`/admin/config`、`/admin/logs`、`/admin/errors`（凭据脱敏；配置 `panel_auth` 后整面走 Basic Auth，见 §9）
+- **保留期清理（v0.5.7）**：终态任务与转存产物默认保留 7 天 / 上限 2000 条，过期自动清理（含孤儿产物与 `/v1/videos` 内存任务）；按 API Key 令牌桶限流（默认 600 次/分钟）；等待账号槽位超过 32 个直接 429（见 §3、§6）
 - 未支持的能力（图生图 `image`/`mask`、水印、视频参考图、付费分辨率…）**显式 400**，不静默丢参数
 
 > 本项目与商汤科技无关，非官方、未获授权，仅用于本人授权账号的协议互操作与个人学习。
@@ -184,7 +185,7 @@ curl http://127.0.0.1:8790/api/v3/contents/generations/tasks/cgt-20261222080000-
 | 401 | `AuthenticationError` | API Key 错 |
 | 404 | `NotFound` | `model` / 视频任务 `id` 不存在 |
 | 409 | `InvalidParameter` | `/v1/videos/{id}/content` 任务还没完成（`status=queued|in_progress|failed`） |
-| 429 | `AccountRateLimitExceeded` | 上游积分不足 / 上游限流（带 `Retry-After`） |
+| 429 | `AccountRateLimitExceeded` | 上游积分不足 / 上游限流 / 按 API Key 令牌桶超限 / 等待账号槽位的请求超过 `max_waiting_requests`（均带 `Retry-After`） |
 | 502 | `InternalServiceError` | 上游账号失效 / 权限不足 / 上游错误 / 空结果 / 上游 `TIMEOUT`（生成失败） |
 | 504 | `RequestTimeout` | 轮询超时（`generation_timeout_s`，默认 120s；本机 config 420s） |
 
@@ -304,7 +305,12 @@ curl http://127.0.0.1:8790/api/v3/contents/generations/tasks/cgt-20261222080000-
   "artifact_dir": "data/artifacts",
   "artifact_base_url": "",
   "artifact_fetch_timeout_s": 120,
-  "artifact_max_mb": 512
+  "artifact_max_mb": 512,
+  "task_retention_days": 7,
+  "task_max_count": 2000,
+  "panel_auth": "seko:<password>",
+  "api_key_rate_limit_rpm": 600,
+  "max_waiting_requests": 32
 }
 ```
 
@@ -320,10 +326,16 @@ curl http://127.0.0.1:8790/api/v3/contents/generations/tasks/cgt-20261222080000-
 | `artifact_base_url` | 对外下载基址（如 `https://seko.1task.cn`）；空 = 按创建请求的 scheme+host（认 `X-Forwarded-Proto`） |
 | `artifact_fetch_timeout_s` | 单个产物抓取超时（秒，默认 120） |
 | `artifact_max_mb` | 单个产物大小上限（MB，默认 512） |
+| `task_retention_days` | 任务/产物保留天数（默认 7；`<0` 关闭自动清理）。超期的**终态**任务（succeeded/failed/expired/cancelled）从任务库删除并删其产物；同一期限淘汰 `/v1/videos` 内存任务、清理早于保留期的孤儿 `.mp4` 与 >1h 的 `.ark-artifact-*.tmp`。非终态与 `created_at<=0` 的脏记录不参与 |
+| `task_max_count` | 任务库条数上限（默认 2000；`<0` 关闭）。超出时从最旧的终态任务开始删（一次落盘） |
+| `panel_auth` | 管理面板 Basic Auth `"user:pass"`；**空 = 不鉴权**（本地默认）。设置后 `/panel`、`/`、`/v1/stats`、`/admin/*` 全部要求 Basic Auth（401 + `WWW-Authenticate`）；API 面（Bearer API Key）、`/healthz`、`/files/...` 不受影响。生产（公网）必须设置 |
+| `api_key_rate_limit_rpm` | 每把 API Key 每分钟请求数（令牌桶，默认 600；`<0` 关闭）。速率 rpm/60 每秒，突发 `min(60, max(10, rpm/10))`；`/v1/*` 与 `/api/v3/*` 共用同一桶、按 key 下标隔离；超限 429 + `Retry-After` |
+| `max_waiting_requests` | 同时等待账号并发槽位的请求上限（默认 32；`<0` 不限）。槽位空闲不占名额；需要排队且已满 → 立即 429 + `Retry-After: 5`（`/v1/images/generations`、`/v1/videos`、`/api/v3/.../tasks` 三个创建入口一致） |
 
 环境变量覆盖（适合只把密钥放环境里）：`SEKO2API_LISTEN`、`SEKO2API_API_KEYS`（逗号分隔）、
 `SEKO2API_TOKEN` + `SEKO2API_USER_ID` + `SEKO2API_CLIENTID`（+ 可选 `SEKO2API_CANVAS_ID`）、`SEKO2API_CONFIG`、
-`SEKO2API_TASK_STORE_PATH`、`SEKO2API_ARK_WORKER_INTERVAL_S`、`SEKO2API_ARTIFACT_DIR`、`SEKO2API_ARTIFACT_BASE_URL`。
+`SEKO2API_TASK_STORE_PATH`、`SEKO2API_ARK_WORKER_INTERVAL_S`、`SEKO2API_ARTIFACT_DIR`、`SEKO2API_ARTIFACT_BASE_URL`、
+`SEKO2API_TASK_RETENTION_DAYS`、`SEKO2API_TASK_MAX_COUNT`、`SEKO2API_PANEL_AUTH`、`SEKO2API_API_KEY_RATE_LIMIT_RPM`、`SEKO2API_MAX_WAITING_REQUESTS`。
 
 多账号：`accounts[]` 里加多项即可，按轮询选号（每账号独立并发闸）。
 
@@ -384,9 +396,11 @@ go test ./...     # ~4s：图片 size/别名/积分表/多图终态 + 真实加�
 | 方舟面 · 参考素材（image/video/audio/draft_task） | ❌ 400 UnsupportedParameter（`referenceNodes` 需画布素材节点，未打通） |
 | 方舟面 · 产物转存 | ✅ v0.4：成功即抓回本地，`video_url` 为自带签名 URL（`/files/{id}/{sig}/video.mp4`）；失败兜底上游直链、最多重试 5 次 |
 | 方舟面 · `usage` | ✅ v0.4 `points`（上游实扣）＋ v0.5 `completion_tokens`/`total_tokens`（方舟公式估算，`estimated:true`）；❌ 不做积分↔token 汇率换算 |
-| 方舟面 · 产物文件清理 | ❌ 未做自动清理（`DELETE` 任务会删文件；其余按记录保留策略人工清） |
-| 方舟面 · 记录清理 | ❌ 未做自动 prune |
-| 多账号 / 积分轮换 / 管理面板 | 多账号轮询已支持；管理面板 `https://seko.1task.cn/panel`（v0.5.3，公开只读、凭据脱敏，8 个视图）；签到、积分自动对账未做 |
+| 方舟面 · 产物文件清理 | ✅ v0.5.7：保留期到期随任务清理；孤儿 `.mp4` 与残留临时文件由清扫兜底；`DELETE` 任务立即删文件 |
+| 方舟面 · 记录清理 | ✅ v0.5.7：`task_retention_days`（默认 7）/ `task_max_count`（默认 2000）后台清扫（启动一次 + 每 10 分钟）；只删终态任务，不删仍需查询的进行中任务 |
+| 限流 / 排队上限 | ✅ v0.5.7：按 API Key 令牌桶（默认 600 次/分钟）+ 等待账号槽位上限（默认 32）→ 429 + `Retry-After`；nginx 另有按 IP 的 600r/m |
+| 面板鉴权 | ✅ v0.5.7：`panel_auth`（Basic Auth）保护 `/panel`、`/`、`/v1/stats`、`/admin/*`；线上已开启 |
+| 多账号 / 积分轮换 / 管理面板 | 多账号轮询已支持；管理面板 `https://seko.1task.cn/panel`（v0.5.3，凭据脱敏，8 个视图；v0.5.7 起线上走 Basic Auth 登录）；签到、积分自动对账未做 |
 | 促销到期 | `promoEndAt = 2026-12-22 23:59:59 (+08)`，过期后 `PointsFor` 自动回原价（1K=4/2K=5/4K=10），`usage.points` 以上游 `deductPoints` 为准 |
 | 部署 | 已上线 `ai-prod`（`154.40.45.22`，容器回环 `127.0.0.1:39087`）：**https://seko.1task.cn** · 面板 **https://seko.1task.cn/panel**（宝塔 nginx + Let's Encrypt，部署声明见 `deploy/ai-prod/`） |
 
@@ -410,6 +424,9 @@ panel.html     管理面板前端（单文件，go:embed；零外部依赖）
 panel_test.go  面板零计费测试（路由 / 脱敏 / 聚合 / 日志中间件 / 刷新节流）
 ref.go         参考图（图生图 / 多图生图）：image 字段解析、外链下载（SSRF 守卫）、上传 OSS + 建画布节点
 ref_test.go    参考图零计费测试（解析 / 单图多图全链路 / 坏输入 / 上游失败 / 超限）
+ratelimit.go   按 API Key 的令牌桶限流（P1）
+retention.go   保留期清理：终态任务/产物/孤儿文件/内存视频任务（P1，启动+每 10 分钟）
+p1_test.go     P1 加固测试（保留期 / 面板 Basic Auth / 限流 / 等待上限 / HTTP 超时）
 api.go         HTTP handler：/v1/images/generations、/v1/models、/healthz、错误映射、图片尺寸探测
 errors.go      方舟错误信封
 assets/seko_wasm_20260909123627_bg.wasm   站点 wasm（sha256 3392ea1d…76cfb，137,513 B）
@@ -454,7 +471,7 @@ docs/ark-protocol.md                      方舟协议面：映射 / 降级矩�
 | 配置 | 模型与档位 `#models` | `seko-nb3` 档位促销/原价、`seko-video-2.0` 档位单价与会员要求、促销窗口 |
 | 配置 | 运行配置 `#config` | 只读运行配置快照（`/admin/config`）、面板数据端点、接口端点速查、运行备忘 |
 
-数据端点（公开只读，不要求 API Key）：
+数据端点（只读，不要求 API Key；配置 `panel_auth` 后与 `/panel` 一样需要 Basic Auth 登录）：
 
 | 端点 | 说明 |
 |---|---|
@@ -468,8 +485,9 @@ docs/ark-protocol.md                      方舟协议面：映射 / 降级矩�
 设计约束（对抗审查要点）：
 
 - **不回传凭据原文**：账号 token 只给长度与 JWT `userName` 昵称；`user_id` / `clientid` 掩码；API Key 只给数量。
-  但面板**公网可读**（与 miora2api 一致，未加登录）⇒ 任务 Prompt、产物下载 URL（含 `/files/{id}/{sig}` 签名）、
-  请求日志对所有能访问 `https://seko.1task.cn/panel` 的人可见；对隐私敏感时应在 nginx 入口层挡掉 `/panel`、`/admin/`、`/v1/stats`（`return 404`）并只走 SSH 隧道。
+- **面板鉴权（v0.5.7）**：设置 `panel_auth: "user:pass"`（或 `SEKO2API_PANEL_AUTH`）后，`/panel`、`/`、`/v1/stats`、`/admin/*` 全部要求 HTTP Basic Auth
+  （401 + `WWW-Authenticate: Basic`；用户名/密码常数时间比较）。未设置则不鉴权（本地开发默认）。
+  面板含任务 Prompt、产物下载 URL（含 `/files/{id}/{sig}` 签名）、请求日志，**公网部署必须设置 `panel_auth`**（线上 ai-prod 已开启，凭据在 `/opt/seko2api/.env`）。
 - **匿名访问者无法借面板扣积分**：服务端不提供生成写端点；生成调试由浏览器带 API Key 直连 `/v1/*`。
   余额刷新是唯一的上游写触发点，但只读且服务端节流（≤1 次 / 3s / 账号）。
 - **日志不落 capability 签名**：中间件用 Go 1.22 路由模式（`r.Pattern`）作为端点名，`/files/{id}/{sig}/{name}` 的真实签名不会进日志；

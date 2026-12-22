@@ -254,6 +254,31 @@ func (s *arkStore) Delete(id string) error {
 	return s.commit(next)
 }
 
+// DeleteMany 批量删除任务，只落盘一次（保留期清理用）。返回实际删除条数。
+func (s *arkStore) DeleteMany(ids []string) (int, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	tasks := s.current.Load().tasks
+	next := maps.Clone(tasks)
+	removed := 0
+	for _, id := range ids {
+		if _, ok := next[id]; ok {
+			delete(next, id)
+			removed++
+		}
+	}
+	if removed == 0 {
+		return 0, nil
+	}
+	if err := s.commit(next); err != nil {
+		return 0, err
+	}
+	return removed, nil
+}
+
 // orderedTasks 只供内部只读遍历，调用者不得修改切片或任务。
 func (s *arkStore) orderedTasks() []*ArkTask {
 	snap := s.current.Load()

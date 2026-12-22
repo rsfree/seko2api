@@ -298,11 +298,15 @@ func (svc *Service) handleVideoCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 积分闸 + 并发闸
+	// 积分闸 + 并发闸（排队超过 max_waiting_requests 直接 429）
 	acc, sem := svc.pickAccount()
 	setReqAccount(r, acc.Name)
 	ctx := r.Context()
-	if !acquireSlot(ctx, sem) {
+	if acquired, limited := svc.acquireAccountSlot(ctx, sem); limited {
+		w.Header().Set("Retry-After", "5")
+		writeAPIError(w, &apiError{Status: http.StatusTooManyRequests, Code: codeRateLimit, Message: "too many requests waiting for an account slot, retry later"})
+		return
+	} else if !acquired {
 		writeAPIError(w, &apiError{Status: http.StatusRequestTimeout, Code: codeTimeout, Message: "request canceled while waiting for a free account slot"})
 		return
 	}

@@ -34,7 +34,7 @@ import (
 	"unicode/utf8"
 )
 
-const serviceVersion = "v0.5.7"
+const serviceVersion = "v0.5.8"
 
 type Service struct {
 	cfg           *Config

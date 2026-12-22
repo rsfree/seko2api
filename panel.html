@@ -598,7 +598,7 @@ ul.notes code { font-size:11.5px; background:var(--surface-2); padding:1px 5px; 
           <div class="pad"><table class="kv plain" id="cfgKv"></table></div>
         </div>
         <div class="box">
-          <header><h3>面板数据端点 <span class="hint">公开只读；刷新余额为上游只读查询</span></h3></header>
+          <header><h3>面板数据端点 <span class="hint">配置 panel_auth 后需 Basic Auth；刷新余额为上游只读查询</span></h3></header>
           <div class="pad">
             <table class="kv plain">
               <tr><td>GET <code>/v1/stats</code></td><td>账号池 / 任务 / 产物 / 模型 / 用量主数据</td></tr>
@@ -640,7 +640,9 @@ GET  /files/{id}/{sig}/video.mp4   转存产物（能力 URL，路径签名即�
               <li>上游 Seko <code>gen-image</code> / <code>multi-ref-video</code> 都是异步；同步生图内部轮询 detail 直到全部子生成终态。</li>
               <li>方舟协议面任务持久化在 <code>task_store_path</code>；<code>ark_worker_interval_s=0</code> 时只在 GET 时惰性推进（带回调的任务由协调器推进）。</li>
               <li>产物转存成功后 <code>content.video_url</code> 换成带签名的 <code>/files/{id}/{sig}/video.mp4</code>，不暴露上游域名。</li>
-              <li>本面板公网可读，只回脱敏数据：账号 token 只给长度与 JWT 昵称，API Key 只给数量；不会回传任何凭据原文。</li>
+              <li>面板凭据脱敏：账号 token 只给长度与 JWT 昵称，API Key 只给数量，不回传任何凭据原文；公网部署须在 config/env 设置 <code>panel_auth</code>（Basic Auth 保护 /panel、/v1/stats、/admin/*）。</li>
+              <li>保留期清理（默认 7 天 / 2000 条）：过期终态任务与其产物、孤儿产物、内存 /v1/videos 任务自动清理；缺时间戳的记录与非终态任务不参与。</li>
+              <li>限流：每把 API Key 令牌桶（默认 600 次/分钟，突发 60）；等待账号槽位的请求超过 <code>max_waiting_requests</code>（默认 32）直接 429 + Retry-After。</li>
             </ul>
           </div>
         </div>
@@ -1378,6 +1380,12 @@ function renderConfig(){
     ['产物对外基址', c.artifact_base_url || '（空：跟随创建请求的 scheme + host）'],
     ['产物抓取超时', c.artifact_fetch_timeout_s + ' s'],
     ['单产物大小上限', c.artifact_max_mb + ' MB'],
+    ['任务/产物保留期', c.task_retention_days > 0 ? (c.task_retention_days + ' 天（终态任务与产物自动清理）') : '关闭（负数）'],
+    ['任务库条数上限', c.task_max_count > 0 ? (c.task_max_count + ' 条（超出时从最旧终态任务开始删）') : '关闭（负数）'],
+    ['面板鉴权（Basic Auth）', c.panel_auth_enabled ? '已开启（/panel、/v1/stats、/admin/* 需登录）' : '未开启（公网部署务必设置 panel_auth）'],
+    ['API Key 限流', c.api_key_rate_limit_rpm > 0 ? (c.api_key_rate_limit_rpm + ' 次/分钟/Key（令牌桶）') : '关闭（负数）'],
+    ['等待账号槽位上限', c.max_waiting_requests > 0 ? (c.max_waiting_requests + ' 个（超出直接 429）') : '不限（负数）'],
+    ['HTTP 超时', '读头 10s · 读体 30s · 空闲 90s · 写超时 不设（同步生图可长跑）'],
     ['启动时间 / 运行时长', fmtTime(c.started_at) + ' · ' + fmtUptime(c.uptime_s)],
   ];
   $('cfgKv').innerHTML = kv.map(x => '<tr><td>' + esc(x[0]) + '</td><td>' + esc(x[1]) + '</td></tr>').join('');

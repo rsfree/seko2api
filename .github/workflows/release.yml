@@ -1,0 +1,451 @@
+name: Release
+
+# 发版流水线（混合模型）—— 版本号的唯一来源是 git tag（vX.Y.Z）：
+#   - push main         → 自动 patch 自增：写回 api.go 的 serviceVersion（chore(release) 提交）→
+#                         go vet/test → 5 平台二进制 → 镜像构建 + 冒烟 → 推 ghcr → 打 tag → 建 Release
+#   - push tag vX.Y.Z   → 不递增：按该 tag 发布（源码 serviceVersion 未同步时由 bump 补齐并前移 tag）
+#   - workflow_dispatch → 填 tag = 补发/重跑该版本（幂等）；留空 = 按 main 最新提交自动 patch 自增
+#
+# 说明：
+#   - GITHUB_TOKEN 推送的 commit / tag 不会触发其他 workflow，所以测试/构建/镜像/Release 全在本文件内闭环。
+#   - auto / 人工 tag 的 tag 都在镜像推送成功之后才打/前移：构建失败不会留下「有 tag、没产物」的半成品。
+#   - Release 步骤幂等（已存在则只补传附件）：失败后可以放心重跑同一 tag。
+#   - 逃生阀：commit message 含 [skip release] 的 push 只跑 resolve + 测试，不发版。
+on:
+  push:
+    branches: [main]
+    tags: ['v[0-9]*.[0-9]*.[0-9]*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要补发的 tag（必须已存在，如 v0.5.0）；留空 = 按 main 最新提交走自动 patch 自增'
+        required: false
+        default: ''
+
+# 同分支串行：并发发版会各自读到同一个 tag 再各自自增，必然撞版本。
+# 不用 cancel-in-progress：发版跑一半被取消可能留下半成品。
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # resolve：定模式（skip/auto/tag）、版本号、上一个版本、检出的提交、changelog
+  # ---------------------------------------------------------------------------
+  resolve:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      mode: ${{ steps.ver.outputs.mode }}
+      tag: ${{ steps.ver.outputs.tag }}
+      version: ${{ steps.ver.outputs.version }}
+      prev: ${{ steps.ver.outputs.prev }}
+      commit: ${{ steps.ver.outputs.commit }}
+      latest: ${{ steps.ver.outputs.latest }}
+      body: ${{ steps.notes.outputs.body }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # 补发 → 检出那个 tag；tag 推送 → 检出该 tag；push main → 钉死 github.sha
+          # （github.ref 是移动指针：等构建跑完可能已指向后来的提交，tag 会打错位置）
+          ref: ${{ inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref || github.sha) }}
+          fetch-depth: 0 # 缺它拿不到历史 tag，版本号会永远从 v0.0.1 起算
+
+      - name: Resolve version
+        id: ver
+        env:
+          INPUT_TAG: ${{ inputs.tag || '' }}
+          REF: ${{ github.ref }}
+          REF_TYPE: ${{ github.ref_type }}
+          ACTOR: ${{ github.actor }}
+          HEAD_MSG: ${{ github.event.head_commit.message || '' }}
+        run: |
+          set -euo pipefail
+          MODE=""; TAG=""; PREV=""; VERSION=""
+
+          if [ "$ACTOR" = "github-actions[bot]" ]; then
+            MODE=skip
+            echo "skip: actor is github-actions[bot]"
+          elif [ -n "$INPUT_TAG" ]; then
+            MODE=tag; TAG="$INPUT_TAG"
+          elif [ "$REF_TYPE" = "tag" ]; then
+            MODE=tag; TAG="${REF#refs/tags/}"
+          elif printf '%s' "$HEAD_MSG" | grep -qF '[skip release]'; then
+            MODE=skip
+            echo "skip: [skip release] found in commit message"
+          else
+            MODE=auto
+          fi
+
+          if [ "$MODE" = "tag" ]; then
+            case "$TAG" in
+              v[0-9]*.[0-9]*.[0-9]*) ;;
+              *) echo "::error::tag must look like vX.Y.Z, got '${TAG}'"; exit 1 ;;
+            esac
+            VERSION="${TAG#v}"
+            PREV=$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' "${TAG}^" 2>/dev/null || true)
+          elif [ "$MODE" = "auto" ]; then
+            PREV=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n1 || true)
+            BASE="${PREV:-v0.0.0}"
+            CORE="${BASE#v}"
+            IFS=. read -r MA MI PA <<< "$CORE"
+            PA="${PA%%[-+]*}" # 剥掉 -rc.1 之类后缀，否则 $(( )) 报错
+            VERSION="${MA}.${MI}.$((PA + 1))"
+            TAG="v${VERSION}"
+          fi
+
+          # 是否应标为 Latest release：只有当前最大版本才算（补发旧 tag 时不能把 Latest 抢走）
+          LATEST=false
+          if [ "$MODE" = "auto" ]; then
+            LATEST=true
+          elif [ "$MODE" = "tag" ]; then
+            TOP=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n1 || true)
+            if [ "$TAG" = "$TOP" ]; then LATEST=true; fi
+          fi
+
+          COMMIT=$(git rev-parse HEAD)
+          {
+            echo "mode=${MODE}"
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+            echo "prev=${PREV}"
+            echo "commit=${COMMIT}"
+            echo "latest=${LATEST}"
+          } >> "$GITHUB_OUTPUT"
+          echo "mode=${MODE} tag=${TAG} version=${VERSION} prev=${PREV:-<none>} commit=${COMMIT} latest=${LATEST}"
+
+      - name: Build changelog
+        id: notes
+        if: ${{ steps.ver.outputs.mode != 'skip' }}
+        env:
+          MODE: ${{ steps.ver.outputs.mode }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          PREV: ${{ steps.ver.outputs.prev }}
+        run: |
+          set -euo pipefail
+          LIMIT=""
+          if [ "$MODE" = "auto" ]; then
+            if [ -n "$PREV" ]; then RANGE="${PREV}..HEAD"; else RANGE="HEAD"; LIMIT="--max-count=50"; fi
+          else
+            if [ -n "$PREV" ]; then RANGE="${PREV}..${TAG}"; else RANGE="${TAG}"; LIMIT="--max-count=50"; fi
+          fi
+          {
+            echo 'body<<CHANGELOG_EOF'
+            echo '## Changes'
+            # shellcheck disable=SC2086
+            git log "$RANGE" $LIMIT --no-merges --pretty='- %s (%h)' || echo '- Initial release'
+            if [ -n "$PREV" ]; then
+              echo
+              echo "**Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${PREV}...${TAG}"
+            fi
+            echo 'CHANGELOG_EOF'
+          } >> "$GITHUB_OUTPUT"
+
+  # ---------------------------------------------------------------------------
+  # bump：把源码里的 serviceVersion 写回成发布版本（auto 与 tag 模式都适用）
+  #   - 已是目标版本 → no-op（幂等：连续 push / 补发重跑都安全）
+  #   - 否则改 api.go → chore(release): vX.Y.Z [skip release] 提交 → push HEAD:main
+  # 必须排在测试/镜像之前：否则镜像里的 /healthz 与 tag 对不上，冒烟会红。
+  # ---------------------------------------------------------------------------
+  bump:
+    needs: resolve
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      sha: ${{ steps.b.outputs.sha }}
+      bumped: ${{ steps.b.outputs.bumped }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+          fetch-depth: 0
+
+      - name: Sync serviceVersion in api.go
+        id: b
+        env:
+          MODE: ${{ needs.resolve.outputs.mode }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          echo "bumped=false" >> "$GITHUB_OUTPUT"
+          if [ "$MODE" = "skip" ]; then
+            echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          TARGET="const serviceVersion = \"v${VERSION}\""
+          if grep -qFx "$TARGET" api.go; then
+            echo "serviceVersion already v${VERSION} - no bump commit"
+            echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! grep -qE '^const serviceVersion = "v[0-9]+\.[0-9]+\.[0-9]+"$' api.go; then
+            echo "::error::const serviceVersion not found in api.go"; exit 1
+          fi
+          sed -i -E "s|^const serviceVersion = \"v[0-9]+\.[0-9]+\.[0-9]+\"$|const serviceVersion = \"v${VERSION}\"|" api.go
+          git diff -- api.go
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add api.go
+          git commit -m "chore(release): v${VERSION} [skip release]"
+          for attempt in 1 2 3; do
+            if git push origin HEAD:main; then
+              echo "pushed bump commit $(git rev-parse HEAD)"
+              echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+              echo "bumped=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::warning::bump push rejected (attempt ${attempt}/3); rebasing on origin/main"
+            git fetch origin 'main:refs/remotes/origin/main'
+            if ! git rebase refs/remotes/origin/main; then
+              git rebase --abort || true
+              echo "::error::bump commit conflicts with latest main"; exit 1
+            fi
+          done
+          echo "::error::failed to push bump commit after 3 attempts"; exit 1
+
+  # ---------------------------------------------------------------------------
+  # test：go vet + 全量测试；非 skip 模式再构建 5 平台二进制到 dist/ 并上交 artifact
+  # ---------------------------------------------------------------------------
+  test:
+    needs: [resolve, bump]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.bump.outputs.sha }}
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: go vet && go test
+        run: |
+          set -euo pipefail
+          go vet ./...
+          go test ./...
+
+      - name: Build release binaries into dist/
+        if: ${{ needs.resolve.outputs.mode != 'skip' }}
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do
+            GOOS="${target%/*}"; GOARCH="${target#*/}"
+            EXT=""
+            if [ "$GOOS" = "windows" ]; then EXT=".exe"; fi
+            name="seko2api_${VERSION}_${GOOS}_${GOARCH}"
+            CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -trimpath -ldflags '-s -w' -o "dist/${name}${EXT}" .
+            if [ "$GOOS" = "windows" ]; then
+              (cd dist && zip -q "${name}.zip" "${name}${EXT}")
+            else
+              (cd dist && tar czf "${name}.tar.gz" "${name}")
+            fi
+            rm -f "dist/${name}${EXT}"
+          done
+          (cd dist && sha256sum -- * > SHA256SUMS)
+          ls -lh dist
+
+      - name: Verify dist/
+        if: ${{ needs.resolve.outputs.mode != 'skip' }}
+        run: |
+          set -euo pipefail
+          if [ -z "$(ls -A dist 2>/dev/null || true)" ]; then
+            echo "::error::dist/ is empty"; exit 1
+          fi
+          ls -la dist
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ needs.resolve.outputs.mode != 'skip' }}
+        with:
+          name: dist-${{ needs.resolve.outputs.tag }}
+          path: dist/
+          retention-days: 30
+
+  # ---------------------------------------------------------------------------
+  # image：本地 build → 冒烟（不过不推）→ 推 ghcr 三个 tag（<版本> / latest / sha-<7位>）
+  # ---------------------------------------------------------------------------
+  image:
+    needs: [resolve, bump, test]
+    if: ${{ needs.resolve.outputs.mode != 'skip' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.bump.outputs.sha }}
+
+      - name: Build local image
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/$(printf '%s' '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')"
+          echo "IMAGE=${IMAGE}" >> "$GITHUB_ENV"
+          docker build -t seko2api:smoke .
+          docker image inspect seko2api:smoke --format 'local image id: {{.Id}}'
+
+      - name: Smoke test image BEFORE pushing
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          docker rm -f seko2api-smoke >/dev/null 2>&1 || true
+          cleanup() {
+            echo '--- container logs ---'
+            docker logs seko2api-smoke 2>&1 || true
+            docker rm -f seko2api-smoke >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          # 启动期只需要：API key（鉴权白名单）+ 一个账号（占位值，冒烟不碰上游）+ 可写的任务库目录。
+          # 用「合法但不需要真凭据」的占位值；distroless 非 root，写 /tmp（临时挂个 tmpfs，不依赖镜像自带）。
+          docker run -d --name seko2api-smoke -p 18790:8790 --tmpfs /tmp:rw,mode=1777 \
+            -e SEKO2API_LISTEN=0.0.0.0:8790 \
+            -e SEKO2API_API_KEYS=sk-smoke-test \
+            -e SEKO2API_TOKEN=smoke-token \
+            -e SEKO2API_USER_ID=smoke-user \
+            -e SEKO2API_CLIENTID=smoke-client \
+            -e SEKO2API_TASK_STORE_PATH=/tmp/seko2api/ark_tasks.json \
+            -e SEKO2API_ARTIFACT_DIR=/tmp/seko2api/artifacts \
+            seko2api:smoke
+
+          ok=""
+          for _ in $(seq 1 30); do
+            if curl -fsS -o /tmp/healthz.json http://127.0.0.1:18790/healthz 2>/dev/null; then ok=1; break; fi
+            sleep 1
+          done
+          if [ -z "$ok" ]; then
+            echo "::error::/healthz not reachable within 30s"
+            exit 1
+          fi
+
+          # 1) /healthz 版本 == 发布版本（证明 bump 真的进了镜像）
+          VERSION="$VERSION" python3 - <<'PY'
+          import json, os
+          hz = json.load(open('/tmp/healthz.json'))
+          assert hz.get('status') == 'ok', hz
+          assert hz.get('version') == 'v' + os.environ['VERSION'], hz
+          print('healthz ok, version =', hz['version'])
+          PY
+
+          # 2) 无 key → 401（本地鉴权拦截）
+          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18790/v1/models)
+          if [ "$code" != "401" ]; then echo "::error::/v1/models without key => $code, want 401"; exit 1; fi
+
+          # 3) 带 key → 200 且图片/视频模型都在
+          code=$(curl -s -o /tmp/models.json -w '%{http_code}' -H 'Authorization: Bearer sk-smoke-test' http://127.0.0.1:18790/v1/models)
+          if [ "$code" != "200" ]; then echo "::error::/v1/models with key => $code, want 200"; exit 1; fi
+          python3 - <<'PY'
+          import json
+          ids = [m['id'] for m in json.load(open('/tmp/models.json')).get('data', [])]
+          assert 'seko-nb3' in ids and 'seko-video-2.0' in ids, ids
+          print('models ok:', ids)
+          PY
+
+          # 4) 产物 capability URL：签名不对 → 404（不泄露任务是否存在）
+          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18790/files/nope/badsig/video.mp4)
+          if [ "$code" != "404" ]; then echo "::error::/files bad signature => $code, want 404"; exit 1; fi
+
+          echo "smoke passed"
+
+      - name: Log in to ghcr.io
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u '${{ github.actor }}' --password-stdin
+
+      - name: Push image tags (<version> / latest / sha-<short>)
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          LATEST: ${{ needs.resolve.outputs.latest }}
+        run: |
+          set -euo pipefail
+          SHORT=$(git rev-parse --short=7 HEAD)
+          TAGS="${VERSION} sha-${SHORT}"
+          # 只有当前最大版本才动 :latest —— 补发旧 tag 时不能把 latest 倒回去
+          if [ "$LATEST" = "true" ]; then TAGS="latest ${TAGS}"; fi
+          for t in $TAGS; do docker tag seko2api:smoke "${IMAGE}:${t}"; done
+          first=""
+          for t in $TAGS; do
+            out=$(docker push "${IMAGE}:${t}" 2>&1)
+            echo "$out"
+            d=$(printf '%s\n' "$out" | grep -oE 'sha256:[0-9a-f]{64}' | tail -n1 || true)
+            if [ -z "$d" ]; then echo "::error::no digest in push output for ${IMAGE}:${t}"; exit 1; fi
+            if [ -z "$first" ]; then
+              first="$d"
+            elif [ "$first" != "$d" ]; then
+              echo "::error::digest mismatch: ${first} vs ${d} (:${t})"; exit 1
+            fi
+            echo ":${t} digest=${d}"
+          done
+
+  # ---------------------------------------------------------------------------
+  # release：auto 模式打 annotated tag / 人工 tag 因 bump 前移 → 建 Release（幂等）
+  # ---------------------------------------------------------------------------
+  release:
+    needs: [resolve, bump, test, image]
+    if: ${{ needs.resolve.outputs.mode != 'skip' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.bump.outputs.sha }}
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist-${{ needs.resolve.outputs.tag }}
+          path: dist
+
+      - name: Tag the release commit
+        env:
+          MODE: ${{ needs.resolve.outputs.mode }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          BUMPED: ${{ needs.bump.outputs.bumped }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if [ "$MODE" = "auto" ]; then
+            if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              echo "::error::tag ${TAG} already exists (concurrent release?)"; exit 1
+            fi
+            git tag -a "$TAG" -m "Release $TAG"
+            git push origin "$TAG"
+            echo "created tag $TAG at $(git rev-parse HEAD)"
+          elif [ "$BUMPED" = "true" ]; then
+            # 人工 tag 打在 bump 之前的提交上：把 tag 前移到带 serviceVersion 的 chore(release) 提交
+            git tag -f -a "$TAG" -m "Release $TAG"
+            git push -f origin "refs/tags/$TAG"
+            echo "moved tag $TAG -> $(git rev-parse HEAD)"
+          else
+            echo "tag $TAG already points at the release commit"
+          fi
+
+      - name: Create GitHub Release (idempotent)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          LATEST: ${{ needs.resolve.outputs.latest }}
+          BODY: ${{ needs.resolve.outputs.body }}
+        run: |
+          set -euo pipefail
+          notes=$(mktemp)
+          printf '%s\n' "$BODY" > "$notes"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release $TAG already exists -- uploading assets idempotently"
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" --title "Release $TAG" --notes-file "$notes" --latest="$LATEST" dist/*
+          fi

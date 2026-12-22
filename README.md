@@ -3,7 +3,8 @@
 把商汤 **Seko**（`seko.sensetime.com`）网页端「无限画布」的生图 / 生视频能力反代成 OpenAI 风格 API。
 
 - **图片**：`POST /v1/images/generations` — NB 3（`sky-nano-banana-3`），文生图，同步出结果
-- **视频（方舟协议面，推荐）**：`POST /api/v3/contents/generations/tasks` → `GET /api/v3/contents/generations/tasks/{id}`（+ 列表 / DELETE / 回调 / dry-run）— 逐字对齐火山方舟 Seedance 视频生成契约：创建只回 `{id}`、六态任务对象、方舟错误信封（见 §2.7 与 [`docs/ark-protocol.md`](docs/ark-protocol.md)）
+- **视频（方舟协议面，推荐）**：`POST /api/v3/contents/generations/tasks` → `GET /api/v3/contents/generations/tasks/{id}`（+ 列表 / DELETE / 回调 / dry-run）— 逐字对齐火山方舟 Seedance 视频生成契约：创建只回 `{id}`、六态任务对象、`usage.points` 实扣积分、方舟错误信封（见 §2.7 与 [`docs/ark-protocol.md`](docs/ark-protocol.md)）
+- **产物转存（v0.4）**：方舟面任务成功后自动把上游 mp4 抓回本地，`content.video_url` 换成带签名的自有 URL（`/files/{id}/{sig}/video.mp4`，不暴露上游域名、不依赖上游链接寿命）
 - **视频（`/v1/videos` 自定义面，v0.2）**：`POST /v1/videos` → `GET /v1/videos/{id}` → `GET /v1/videos/{id}/content` — 同一上游、同一模型的简化异步任务面
 - 单二进制、无浏览器运行时：请求/响应的混合加密直接用 [wazero](https://wazero.io) 跑站点自己的 wasm（见 `crypto.go`）
 - 纯 HTTP 调上游：提交（`gen-image` / `multi-ref-video`）→ 轮询节点 `detail` → 取 `genFileUrl`
@@ -238,7 +239,8 @@ curl http://127.0.0.1:8790/api/v3/contents/generations/tasks/cgt-20261222080000-
 
 ```json
 {"id":"cgt-…","model":"seko-video-2.0","status":"succeeded",
- "content":{"video_url":"https://seko-resource.sensetime.com/…mp4"},
+ "content":{"video_url":"https://seko.1task.cn/files/cgt-…/<sig>/video.mp4"},
+ "usage":{"points":10},
  "created_at":1797881188,"updated_at":1797881234,
  "resolution":"720p","ratio":"16:9","duration":5,"framespersecond":24,
  "service_tier":"default","execution_expires_after":172800,
@@ -246,7 +248,9 @@ curl http://127.0.0.1:8790/api/v3/contents/generations/tasks/cgt-20261222080000-
 ```
 
 - 非终态**没有** `content` / `error` / `duration` 等键（键缺失，不是 `null`）；`error{code,message}` 仅 `failed` / `expired`；`succeeded` 没有 `error` 键。
-- `duration` 是实际时长 `floor(秒)`（5.167 → 5），JSON 整数。**不编造** `usage` / `seed` / `frames`（上游按积分计费，无 token 计量）。
+- `duration` 是实际时长 `floor(秒)`（5.167 → 5），JSON 整数。**不编造** `seed` / `frames` / `completion_tokens`。
+- **`usage`（v0.4）**：`{"points": N}`，来源是上游 `generations[].deductPoints` 的**实测观测**（成功/失败都给——上游对 `TIMEOUT` 也照扣）；没观测到就整块不出现，**绝不拿预估积分顶替**。
+- **产物转存（v0.4）**：`succeeded` 时把上游 mp4 抓回 `artifact_dir/<id>.mp4`（校验 HTTP 200 / 非空 / ≤ `artifact_max_mb` / ISO-BMFF 头），`content.video_url` 切换为 `{artifact_base_url}/files/{id}/{sig}/video.mp4`（签名即凭证，不收 API Key；支持 Range/ETag）。抓取失败**不改任务状态**，`video_url` 兜底上游直链，后续 GET / 协调器最多补抓 5 次；`artifact_dir: "-"` 关闭转存。`DELETE` 任务时文件一并删除。
 - **产物闸门**：上游报 `GENERATING_COMPLETED` 但没 `genFileUrl` → 继续 `running`，超 `artifact_wait_s`（默认 120s）判 `failed` + `ArtifactMissing`；反过来「非终态但已有 `genFileUrl`」→ 直接 `succeeded`；未知状态词 → 收敛 `running`。
 - **错误信封** `{"error":{"code","message","type","param?"}}`：400 `InvalidParameter(.UnsupportedParameter)` / `MissingParameter`；401 `AuthenticationError`；404 `InvalidEndpointOrModel.NotFound`（模型）/ `InvalidEndpoint.NotFound`（任务或跨 API Key）；429 `QuotaExceeded`（积分不足，带 `Retry-After: 60`）/ `RateLimitExceeded.EndpointRPMExceeded`；502 `upstream_authentication_failed`（自造码，上游凭证失效）；500 `InternalServiceError`；504 `RequestTimeout`。
 - **dry-run**：`X-Avm-Dry-Run: 1`（或 `X-Dry-Run: 1`）→ 回 `{dry_run:true,billed:false,canonical{…},upstream{method,path,payload},estimated_points,warnings[]}`，**不调上游、不落任务、不扣积分**。
@@ -272,7 +276,11 @@ curl http://127.0.0.1:8790/api/v3/contents/generations/tasks/cgt-20261222080000-
   "max_concurrent_per_account": 4,
   "task_store_path": "data/ark_tasks.json",
   "ark_worker_interval_s": 15,
-  "artifact_wait_s": 120
+  "artifact_wait_s": 120,
+  "artifact_dir": "data/artifacts",
+  "artifact_base_url": "",
+  "artifact_fetch_timeout_s": 120,
+  "artifact_max_mb": 512
 }
 ```
 
@@ -284,10 +292,14 @@ curl http://127.0.0.1:8790/api/v3/contents/generations/tasks/cgt-20261222080000-
 | `task_store_path` | 方舟面任务库文件（默认 `data/ark_tasks.json`；0600；含随机 `secret` 用于 API Key 指纹） |
 | `ark_worker_interval_s` | 后台协调器周期（秒）。`0` = 关闭（默认）；建议 15，用于回调推送与过期看门狗 |
 | `artifact_wait_s` | 产物闸门等待（秒，默认 120）：上游报成功但无产物超过此值 → `failed` + `ArtifactMissing` |
+| `artifact_dir` | 产物转存目录（默认 `data/artifacts`；`"-"` = 关闭转存，`video_url` 恒为上游直链） |
+| `artifact_base_url` | 对外下载基址（如 `https://seko.1task.cn`）；空 = 按创建请求的 scheme+host（认 `X-Forwarded-Proto`） |
+| `artifact_fetch_timeout_s` | 单个产物抓取超时（秒，默认 120） |
+| `artifact_max_mb` | 单个产物大小上限（MB，默认 512） |
 
 环境变量覆盖（适合只把密钥放环境里）：`SEKO2API_LISTEN`、`SEKO2API_API_KEYS`（逗号分隔）、
 `SEKO2API_TOKEN` + `SEKO2API_USER_ID` + `SEKO2API_CLIENTID`（+ 可选 `SEKO2API_CANVAS_ID`）、`SEKO2API_CONFIG`、
-`SEKO2API_TASK_STORE_PATH`、`SEKO2API_ARK_WORKER_INTERVAL_S`。
+`SEKO2API_TASK_STORE_PATH`、`SEKO2API_ARK_WORKER_INTERVAL_S`、`SEKO2API_ARTIFACT_DIR`、`SEKO2API_ARTIFACT_BASE_URL`。
 
 多账号：`accounts[]` 里加多项即可，按轮询选号（每账号独立并发闸）。
 
@@ -311,8 +323,9 @@ localStorage.getItem('$_Seko_AI_User_Id')   // → user_id
 ## 5. 测试
 
 ```bash
-go test ./...     # ~2s：图片 size/别名/积分表/多图终态 + 真实加密响应解密向量 + 视频模型与解析
+go test ./...     # ~4s：图片 size/别名/积分表/多图终态 + 真实加密响应解密向量 + 视频模型与解析
                   #      + 方舟协议面（校验 50+ 用例 / 后缀剥离 / 状态归一 / 白名单 / 假上游全链路 / 持久化 / 回调 / SSRF）
+                  #      + 产物转存（签名 URL / 落盘校验 / Range / 失败重试上限 / 删除清理）+ usage.points
 ```
 
 方舟协议面测试**全部零计费**（假 Seko 上游 + 合成时间，见 `docs/ark-protocol.md` §7）；响应样本已过 `video-adapter` 的 JSON Schema。
@@ -342,8 +355,9 @@ go test ./...     # ~2s：图片 size/别名/积分表/多图终态 + 真实加�
 | 视频任务表（`/v1/videos`） | ⚠️ 内存态（重启丢列表）；`id` 即上游 `nodeId`，记录本身在上游保留 |
 | 方舟协议面（`/api/v3/…`） | ✅ 创建/查询/列表/DELETE/回调/dry-run；任务持久化（文件）、凭证绑定、六态归一、错误信封 |
 | 方舟面 · 参考素材（image/video/audio/draft_task） | ❌ 400 UnsupportedParameter（`referenceNodes` 需画布素材节点，未打通） |
-| 方舟面 · 产物转存 | ❌ 未做：透传 Seko 直链；Seko 链接寿命 `[未取证]`，别当永久资产 |
-| 方舟面 · `usage` | ❌ 不伪造（Seko 按积分计费，无 token 计量；`usage` 键不出现） |
+| 方舟面 · 产物转存 | ✅ v0.4：成功即抓回本地，`video_url` 为自带签名 URL（`/files/{id}/{sig}/video.mp4`）；失败兜底上游直链、最多重试 5 次 |
+| 方舟面 · `usage` | ✅ v0.4：`{"points": N}`（上游 `deductPoints` 实测观测）；不做积分→token 换算 |
+| 方舟面 · 产物文件清理 | ❌ 未做自动清理（`DELETE` 任务会删文件；其余按记录保留策略人工清） |
 | 方舟面 · 记录清理 | ❌ 未做自动 prune |
 | 多账号 / 积分轮换 / 管理面板 | 多账号轮询已支持；面板、签到、积分对账未做 |
 | 促销到期 | `promoEndAt = 2026-12-22 23:59:59 (+08)`，过期后 `PointsFor` 自动回原价（1K=4/2K=5/4K=10），`usage.points` 以上游 `deductPoints` 为准 |
@@ -363,6 +377,7 @@ video.go       视频模型注册表 + /v1/videos 三个 handler + 任务表（�
 ark_protocol.go  方舟协议纯转换层：请求校验 / 弱校验后缀剥离 / 上游映射 / 六态归一 / 白名单渲染
 ark_store.go     方舟任务文件库（原子写、跨实例可读）+ API Key 指纹（HMAC）
 ark_api.go       方舟面 HTTP handler + dry-run + 回调推送（SSRF 守卫）+ 后台协调器
+artifact.go      产物转存：抓上游 mp4、校验、原子落盘、签名 capability URL 下载端点
 api.go         HTTP handler：/v1/images/generations、/v1/models、/healthz、错误映射、图片尺寸探测
 errors.go      方舟错误信封
 assets/seko_wasm_20260909123627_bg.wasm   站点 wasm（sha256 3392ea1d…76cfb，137,513 B）

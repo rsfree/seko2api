@@ -107,12 +107,21 @@ func (f *fakeSeko) count(substr string) int {
 }
 
 func (f *fakeSeko) setDetail(status, url string, dur float64) {
+	f.setDetailWithPoints(status, url, dur, 0)
+}
+
+// setDetailWithPoints 同 setDetail，但 generations[].deductPoints 带上游实际扣分（usage 来源）。
+func (f *fakeSeko) setDetailWithPoints(status, url string, dur, pts float64) {
+	gen := map[string]any{"id": "gen-1", "nodeId": "node-1", "genStatus": status, "genFileUrl": url, "duration": dur}
+	if pts > 0 {
+		gen["deductPoints"] = pts
+	}
 	body, _ := json.Marshal(map[string]any{
 		"code": 200, "msg": "操作成功",
 		"data": map[string]any{
 			"node": map[string]any{"id": "node-1", "nodeType": "VIDEO", "genType": "MULTI_REF_VIDEO",
 				"genStatus": status, "genFileUrl": url, "genAudioFileUrl": "", "duration": dur},
-			"generations": []map[string]any{{"id": "gen-1", "nodeId": "node-1", "genStatus": status, "genFileUrl": url, "duration": dur}},
+			"generations": []map[string]any{gen},
 		},
 	})
 	f.mu.Lock()
@@ -156,6 +165,9 @@ func newArkSvcAt(t *testing.T, f *fakeSeko, storePath string) *Service {
 		ArtifactWaitS:           120,
 	}
 	cfg.applyDefaults()
+	// 多数生命周期测试不关注产物转存：显式关闭（否则会去 GET 假 detail 里的外链，触网）。
+	// 转存相关测试用 artifact_test.go 里自己的装配（newArtifactSvc）。
+	cfg.ArtifactDir = "-"
 	wc := newTestCrypto(t)
 	sk := NewSeko(wc)
 	sk.Base = f.srv.URL

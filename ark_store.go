@@ -133,6 +133,16 @@ func (s *arkStore) Fingerprint(apiKey string) string {
 	return hex.EncodeToString(mac.Sum(nil))[:16]
 }
 
+// ArtifactSig 是产物下载 URL 的路径签名（capability URL：无需 API Key 即可下载，但必须持有签名）。
+// 用 HMAC-SHA256(secret, "ark-file-v1:"+id) 前 16 字节（32 hex）；secret 只存在任务库文件里（0600），
+// 所以 URL 不可被枚举/伪造；换 key 也改不了签名（签名绑定任务 id，与 API Key 无关）。
+func (s *arkStore) ArtifactSig(id string) string {
+	mac := hmac.New(sha256.New, s.secret)
+	mac.Write([]byte("ark-file-v1:"))
+	mac.Write([]byte(id))
+	return hex.EncodeToString(mac.Sum(nil))[:32]
+}
+
 func (s *arkStore) Get(id string) (*ArkTask, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

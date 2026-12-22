@@ -177,6 +177,7 @@ func (svc *Service) handleArkCreate(w http.ResponseWriter, r *http.Request, keyF
 		Draft:                 false,
 		Status:                arkStatusRunning, // 上游提交即 GENERATING：本层没有独立排队，不产生 queued
 		EstimatedPoints:       plan.Points(),
+		PublicBase:            svc.publicBaseAtCreate(r),
 		CreatedAt:             now,
 		UpdatedAt:             now,
 		StatusHistory:         []arkStatusEvent{{Status: arkStatusRunning, At: now}},
@@ -213,6 +214,9 @@ func (svc *Service) applyArkObservation(id string, obs arkObservation, now int64
 			cur.VideoURL = obs.VideoURL
 			cur.AudioURL = obs.AudioURL
 			cur.DurationActual = obs.Duration
+			if obs.Points > 0 {
+				cur.ActualPoints = obs.Points
+			}
 			cur.ArtifactPendingSince = 0
 			cur.UpdatedAt = now
 			cur.StatusHistory = append(cur.StatusHistory, arkStatusEvent{Status: arkStatusSucceeded, At: now})
@@ -223,6 +227,10 @@ func (svc *Service) applyArkObservation(id string, obs arkObservation, now int64
 			cur.Error = obs.Err
 			if cur.Error == nil {
 				cur.Error = &arkTaskError{Code: "InternalServiceError", Message: "upstream generation failed"}
+			}
+			// 失败也可能已扣分（实测 NB3 TIMEOUT 照扣）；有观测值就记，usage 照实给。
+			if obs.Points > 0 {
+				cur.ActualPoints = obs.Points
 			}
 			cur.UpdatedAt = now
 			cur.StatusHistory = append(cur.StatusHistory, arkStatusEvent{Status: arkStatusFailed, At: now})
@@ -299,7 +307,13 @@ func (svc *Service) handleArkGet(w http.ResponseWriter, r *http.Request, keyFP s
 	now := time.Now().Unix()
 
 	// 终态：直接回记录，不再打扰上游（重启后也能查）。
+	// 成功终态若还没转存（首次抓取失败 / 旧记录），在这里补一次（有次数上限，失败不改变任务状态）。
 	if arkIsTerminal(t.Status) {
+		if t.Status == arkStatusSucceeded && t.ArchivedURL == "" && t.VideoURL != "" {
+			if cur := svc.tryStoreArkArtifact(id); cur != nil {
+				t = cur
+			}
+		}
 		writeArkJSON(w, http.StatusOK, renderArkTask(t))
 		return
 	}
@@ -331,6 +345,13 @@ func (svc *Service) handleArkGet(w http.ResponseWriter, r *http.Request, keyFP s
 	if cur == nil {
 		writeArkError(w, arkInternal("task state could not be updated"))
 		return
+	}
+	// 成功迁移：先把产物抓到本地（video_url 立刻是稳定的自有 URL），再推回调/回包——
+	// 保证回调体与查询响应体是同一份（都带 ArchivedURL）。
+	if cur.Status == arkStatusSucceeded && cur.ArchivedURL == "" {
+		if stored := svc.tryStoreArkArtifact(id); stored != nil {
+			cur = stored
+		}
 	}
 	if statusChanged && cur.CallbackURL != "" {
 		go svc.arkPushCallback(id)
@@ -437,6 +458,7 @@ func (svc *Service) handleArkDelete(w http.ResponseWriter, r *http.Request, keyF
 		writeArkError(w, arkInternal("task could not be deleted"))
 		return
 	}
+	svc.removeArkArtifact(id) // 记录删了，capability URL 立即 404；文件一并清掉
 	log.Printf("ark delete id=%s status=%s", id, t.Status)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
@@ -545,6 +567,10 @@ func (svc *Service) arkWorkerTick(ctx context.Context) {
 	now := time.Now().Unix()
 	for _, t := range svc.ark.List() {
 		if arkIsTerminal(t.Status) {
+			// 成功但未转存（首次抓取失败 / 旧记录）→ 协调器重试，最多 artifactMaxAttempts 次。
+			if t.Status == arkStatusSucceeded && t.ArchivedURL == "" && t.VideoURL != "" {
+				svc.tryStoreArkArtifact(t.ID)
+			}
 			continue
 		}
 		if arkExpired(t, now) {
@@ -565,6 +591,9 @@ func (svc *Service) arkWorkerTick(ctx context.Context) {
 			continue // 观测期失败：下一轮再试
 		}
 		if cur, changed := svc.applyArkObservation(t.ID, observeArkDetail(detail), now); changed && cur != nil {
+			if cur.Status == arkStatusSucceeded && cur.ArchivedURL == "" {
+				svc.tryStoreArkArtifact(t.ID)
+			}
 			svc.arkPushCallback(t.ID)
 		}
 	}

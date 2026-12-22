@@ -1,6 +1,6 @@
 # 方舟（Seedance 原生）视频生成协议面 — 映射、降级与边界
 
-> 实现：`ark_protocol.go`（纯转换层）/ `ark_store.go`（任务持久化 + 凭证指纹）/ `ark_api.go`（HTTP 层 + 回调 + 协调器）。
+> 实现：`ark_protocol.go`（纯转换层）/ `ark_store.go`（任务持久化 + 凭证指纹）/ `ark_api.go`（HTTP 层 + 回调 + 协调器）/ `artifact.go`（产物转存 + 签名下载 URL）。
 > 契约口径：`video-adapter` 技能（canonical = 火山方舟 `/api/v3/contents/generations/tasks` 协议）。
 > 上游：Seko 网页端 `multi-ref-video`（SekoVideo 2.0 · 全能参考 · `Seko-2-0-r2v`，2026-12-22 实测，见 `seko-video-api.md`）。
 
@@ -13,6 +13,7 @@
 | `GET` | `/api/v3/contents/generations/tasks` | 列表（可选端点）：`filter.model` / `filter.status` / `filter.service_tier` / `filter.task_ids`（重复参数）/ `page_num` / `page_size` → `{items,total}` |
 | `DELETE` | `/api/v3/contents/generations/tasks/{id}` | 终态记录删除 → `200 {}`；`running` → `400`（上游无取消端点，不假装取消） |
 | `POST` | 调用方 `callback_url` | 状态迁移时推送**与查询响应体同一份序列化**；5 秒超时、最多 3 次；`cancelled` 不推 |
+| `GET` | `/files/{id}/{sig}/video.mp4` | 产物转存的**能力 URL**（不在 `/api/v3` 下、不收 API Key）：路径签名即凭证；支持 Range/ETag；签名错/未转存/已删除一律 404 |
 
 - 路径逐字等于原生，不加前缀；鉴权 `Authorization: Bearer <api_keys 之一>`，失败也是方舟信封（`401 AuthenticationError` / `Unauthorized`）。
 - 错误信封 `{"error":{"code","message","type","param?"}}`；`code` 取官方码（自造码见 §4）。
@@ -74,12 +75,12 @@
 | `id` `model` `status` `created_at` `updated_at` | 恒有 | `model` 回显请求名；`updated_at` 只在状态/内容变化时前进（unix 秒） |
 | `service_tier` `execution_expires_after` `generate_audio` `draft` `priority` `output_format` | 恒有（已确定的参数回显） | `default` / 请求值 / `true` / `false` / `0` / `mp4` |
 | `safety_identifier` | 请求给了才有 | 原样 |
-| `content.video_url` | **仅 `succeeded`** | 上游 `genFileUrl` 直链（未转存，见 §6） |
+| `content.video_url` | **仅 `succeeded`** | 转存成功后是自有签名 URL `{base}/files/{id}/{sig}/video.mp4`（§5.1）；抓取失败/关闭转存时兜底上游 `genFileUrl` 直链 |
 | `resolution` `ratio` `duration` `framespersecond` | **仅 `succeeded`** | 请求档位 / 实际时长 `floor(5.167)=5`（int）/ `24`（实测 480p/720p 均 24fps） |
 | `error{code,message}` | **仅 `failed` / `expired`** | 见 §4；成功与非终态**没有这个键**（不是 `null`） |
+| `usage` | 观测到上游 `generations[].deductPoints` 才有 | `{"points": <数>}`（上游积分，可小数；成功 **和失败** 都可能出现——上游对 `TIMEOUT` 也照扣）。未观测到整块不出现，**绝不拿预估积分顶替**；不伪造 `completion_tokens` / `total_tokens` |
 
-**永不出现**（不编造）：`usage`（上游按积分计费，不伪造 `completion_tokens`）、`seed`、`frames`、
-`content.last_frame_url`、`tools`、`draft_task_id`。内部字段（prompt、上游 nodeId、回调簿记）不进响应体。
+**永不出现**（不编造）：`seed`、`frames`、`content.last_frame_url`、`tools`、`draft_task_id`、`completion_tokens`。内部字段（prompt、上游 nodeId、上游直链、回调簿记、产物元数据）不进响应体。
 
 **六态归一**（`observeArkDetail`）：
 
@@ -135,13 +136,32 @@
   无 `callback_url` 的任务只在 `GET` 时惰性推进。单实例口径（进程内 Ticker）。
 - **并发**：提交期间占账号并发闸（与 `/v1/...` 共用 `max_concurrent_per_account`）。
 
+### 5.1 产物转存（v0.4）
+
+`content.video_url` 在方舟契约里是**临时载体**（官方 24h 失效）；Seko 直链（`seko-resource.sensetime.com/...mp4`，
+实测 `Cache-Control: max-age=7776000`、无签名参数、公开可读）寿命无承诺且域名属上游。因此成功时**顺手抓回本地**：
+
+| 项 | 设计 |
+|---|---|
+| 触发 | `succeeded` 迁移时同步抓一次（GET 路径 / 协调器路径都走 `tryStoreArkArtifact`）；终态成功但未转存的记录，后续 GET 或协调器 tick 会补抓 |
+| 去重 | 同一任务单飞（`artifactBusy` map）；已有 `archived_url` 不再抓 |
+| 下载 | GET 上游直链，超时 `artifact_fetch_timeout_s`（默认 120s），上限 `artifact_max_mb`（默认 512MB） |
+| 校验 | HTTP 200 + 非空 + 不超限 + ISO-BMFF 头（offset 4 ∈ `ftyp/moov/mdat/free/skip/wide`）——拒绝把 HTML 错误页当视频存 |
+| 落盘 | `artifact_dir/<taskId>.mp4`，临时文件 → fsync → rename，0600，目录 0700；记录 `artifact_bytes` / `artifact_sha256` / `artifact_stored_at` |
+| 交付 URL | `{base}/files/{id}/{sig}/video.mp4`；`{base}` = 配置 `artifact_base_url`，空则取**创建请求**的 scheme+host（认 `X-Forwarded-Proto`）；`sig = HMAC-SHA256(store.secret, "ark-file-v1:"+id)[:32]` |
+| 失败处置 | **不改任务状态**（仍 `succeeded`，`video_url` 兜底上游直链）；`artifact_attempts++`、`artifact_last_error` 记原因（内部字段）；最多重试 `arkArtifactMaxAttempts=5` 次后放弃 |
+| 下载端点 | `GET /files/{id}/{sig}/video.mp4`：只验路径签名 + 记录存在且已转存；`http.ServeContent` 天然支持 `Range`/`HEAD`/`ETag`（sha256）；`Cache-Control: private, max-age=86400`；错签名/未转存/已删 404 |
+| 删除 | `DELETE` 任务 → 删记录（URL 立即 404）并删除本地 mp4 |
+| 关闭 | `artifact_dir: "-"` → 不转存，`video_url` 恒为上游直链 |
+| 运维注意 | 文件无自动清理（同任务记录保留策略）；`data/artifacts/` 已在 `.gitignore` |
+
 ## 6. 明确未做 / 未取证
 
 | 项 | 现状 |
 |---|---|
 | 参考素材（`reference_image` / `reference_video` / `reference_audio` / 首尾帧 / 编辑 / 延长 / 样片） | ❌ 未打通：`referenceNodes` 需要画布素材节点（上传链路未逆向）→ 全部 400 UnsupportedParameter |
-| 产物转存（rehost） | ❌ 未做：透传上游 `seko-resource.sensetime.com` 直链；Seko 链接的寿命 `[未取证]`（非预签名，未见短期过期参数），但**不要当永久资产**写业务表 |
-| `usage` / token 计量 | ❌ 方舟是 token 计费、Seko 是积分计费：不伪造 `usage`；`estimated_points` 只在 dry-run 与内部记录（`estimated_points` 字段）出现 |
+| 产物转存（rehost） | ✅ v0.4：成功即抓回本地，`video_url` 为带签名的自有 URL（§5.1）；上游直链寿命仍未取证（现状只是兜底） |
+| `usage` | ✅ v0.4：`{"points": N}`，来源是上游 `generations[].deductPoints` 实测观测（成功/失败都给）；❌ 不做 token 当量换算（积分≠token，不造假数）；`estimated_points` 只在 dry-run 与内部记录出现 |
 | `cancelled` / `queued` | 不产生（见 §3）；`DELETE` 只删终态记录 |
 | 记录自动清理 | ❌ 未做 prune（保留时间超过 7 天，满足"7 天内可查"） |
 | 1080p / 2k / 4k | ❌ 需付费会员，当前 FREE 账号 400 |
@@ -159,3 +179,4 @@
 - HTTP 全链路（假 Seko）：创建只回 `id`；running→succeeded；终态不再调上游；跨 key 404 且上游零新增调用；dry-run 零调用零落库；DELETE 规则；列表过滤/分页/凭证隔离；重启后（新 Service 同库）终态可读且非终态继续推进；上游错误 8 种 → 方舟信封且不泄上游原文；积分不足 429 + Retry-After 且不提交；观测期 5xx 不污染状态；过期 `expired`。
 - 回调：回调体 == 查询响应体（reflect.DeepEqual）；同状态只推一次；500,500,200 → 3 次 delivered；一直 500 → 3 次 failed；`arkWorkerTick` 无人 GET 也能推进并推送；SSRF 守卫拒绝 loopback/private/CGNAT。
 - 响应样本经 `video-adapter` 技能自带 JSON Schema（Draft 2020-12：`videoTask` / `createResponse` / `error` / `taskListResponse`）校验通过。
+- 产物转存 / usage（`artifact_test.go`，假 mp4 服务 + 假 Seko）：签名 URL 形状与 `video_url` 切换、落盘字节与 sha256、`Range` 206 与 `ETag`、错签名/错文件名/未转存/已删 404；HTML 错误页 / 500 / 空体 / 超限 → 拒绝落盘并回退上游直链 + 计数重试 + 5 次封顶；`artifact_dir="-"` 关闭时恒上游直链且零下载；`DELETE` 删文件且 URL 即 404；`X-Forwarded-Proto` 基址派生与 `artifact_base_url` 覆盖；协调器补抓；`deductPoints` → `usage.points`（成功/失败/多代求和）；白名单含 `usage` 且无观测时杜绝伪造。

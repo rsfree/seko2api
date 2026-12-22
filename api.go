@@ -29,7 +29,7 @@ import (
 	"unicode/utf8"
 )
 
-const serviceVersion = "v0.3.0"
+const serviceVersion = "v0.4.0"
 
 type Service struct {
 	cfg      *Config
@@ -45,6 +45,11 @@ type Service struct {
 	// 方舟协议面（/api/v3/contents/generations/tasks）：任务持久化在文件存储里（重启不丢）。
 	ark     *arkStore
 	arkHTTP *http.Client // 回调出站客户端（SSRF 守卫）
+
+	// 产物转存（v0.4）：同一任务单飞下载 + 抓上游 mp4 的客户端。
+	artifactHTTP *http.Client
+	artifactMu   sync.Mutex
+	artifactBusy map[string]bool
 }
 
 func NewService(cfg *Config, sk *Seko) (*Service, error) {
@@ -61,6 +66,13 @@ func NewService(cfg *Config, sk *Seko) (*Service, error) {
 		videos:   map[string]*videoTask{},
 		ark:      store,
 		arkHTTP:  newArkCallbackClient(),
+
+		artifactBusy: map[string]bool{},
+		artifactHTTP: &http.Client{Transport: &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 30 * time.Second,
+		}},
 	}
 	for i := range svc.acctSem {
 		svc.acctSem[i] = make(chan struct{}, cfg.MaxConcurrentPerAccount)
@@ -82,6 +94,9 @@ func (svc *Service) Routes() http.Handler {
 	mux.HandleFunc("GET /api/v3/contents/generations/tasks", svc.arkAuth(svc.handleArkList))
 	mux.HandleFunc("GET /api/v3/contents/generations/tasks/{id}", svc.arkAuth(svc.handleArkGet))
 	mux.HandleFunc("DELETE /api/v3/contents/generations/tasks/{id}", svc.arkAuth(svc.handleArkDelete))
+
+	// 产物转存下载（capability URL：路径里的签名即凭证，不查 API Key）。
+	mux.HandleFunc("GET /files/{id}/{sig}/{name}", svc.handleArkFile)
 	return mux
 }
 

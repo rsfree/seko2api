@@ -4,7 +4,7 @@ package main
 //
 //	/images   POST /v1/images/generations（OpenAI Images 风格，NB3 文生图）
 //	视频      POST /v1/videos + GET /v1/videos/{id}[/content]（自定义异步任务面，v0.2）
-//	视频      POST/GET/DELETE /api/v3/contents/generations/tasks（火山方舟 Seedance 原生协议面，v0.3）
+//	视频      POST/GET/DELETE /api/v3/contents/generations/tasks（火山方舟 Seedance 原生协议面，v0.3；v0.4 起带产物转存 + usage.points）
 //
 // 单体二进制，零 JS/浏览器运行时：请求加密层直接用 wazero 跑站点自己的 wasm（见 crypto.go）。
 //

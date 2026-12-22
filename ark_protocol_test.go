@@ -449,12 +449,30 @@ func TestRenderArkTaskWhitelistAndTypes(t *testing.T) {
 	if succ["safety_identifier"] != "sid" {
 		t.Fatalf("safety_identifier not echoed: %v", succ)
 	}
+	if _, has := succ["usage"]; has {
+		t.Fatalf("succeeded without observed points must not fabricate usage: %v", succ["usage"])
+	}
+	// succeeded + 已转存：content.video_url 用自有签名 URL，不暴露上游直链
+	arch := cloneArkTask(ok)
+	arch.ArchivedURL = "https://seko.example/files/cgt-x/sig/video.mp4"
+	arch.ActualPoints = 2.5
+	av := renderArkTask(arch)
+	if c, _ := av["content"].(map[string]any); c["video_url"] != arch.ArchivedURL {
+		t.Fatalf("archived video_url not preferred: %v", av["content"])
+	}
+	if u, _ := av["usage"].(map[string]any); u["points"] != 2.5 {
+		t.Fatalf("usage.points must pass through observed (possibly fractional) points: %v", av["usage"])
+	}
 
-	// 3) failed：有 error{code,message}，无 content
+	// 3) failed：有 error{code,message}，无 content；观测到扣分时带 usage.points（失败照扣也要如实计费）
 	failed := cloneArkTask(base)
 	failed.Status = arkStatusFailed
+	failed.ActualPoints = 10
 	failed.Error = &arkTaskError{Code: "InternalServiceError", Message: "upstream generation failed (status=TIMEOUT)"}
 	fr := renderArkTask(failed)
+	if u, ok := fr["usage"].(map[string]any); !ok || u["points"] != float64(10) {
+		t.Fatalf("failed task with observed points must carry usage.points=10, got %v", fr["usage"])
+	}
 	if _, hasContent := fr["content"]; hasContent {
 		t.Fatalf("failed must not carry content: %v", fr)
 	}
@@ -563,5 +581,30 @@ func TestArkErrorEnvelopeShape(t *testing.T) {
 	}
 	if body["code"] != "InvalidParameter.UnsupportedParameter" || body["type"] != "BadRequest" {
 		t.Fatalf("code/type wrong: %s", b)
+	}
+}
+
+func TestObserveArkDetailPoints(t *testing.T) {
+	mk := func(st, url string, dur float64, pts ...float64) *NodeDetail {
+		var d NodeDetail
+		d.Node.GenStatus = st
+		d.Node.GenFileURL = url
+		d.Node.Duration = dur
+		for _, p := range pts {
+			d.Generations = append(d.Generations, GenItem{GenStatus: st, GenFileURL: url, Duration: dur, DeductPoints: p})
+		}
+		return &d
+	}
+	if o := observeArkDetail(mk("GENERATING_COMPLETED", "https://cdn/v.mp4", 5.167, 10)); o.Status != arkStatusSucceeded || o.Points != 10 {
+		t.Fatalf("points not observed on success: %+v", o)
+	}
+	if o := observeArkDetail(mk("GENERATING", "", 0)); o.Status != arkStatusRunning || o.Points != 0 {
+		t.Fatalf("running must not carry points: %+v", o)
+	}
+	if o := observeArkDetail(mk("TIMEOUT", "", 0, 5)); o.Status != arkStatusFailed || o.Points != 5 {
+		t.Fatalf("failed detail: upstream may still charge, points must be observed: %+v", o)
+	}
+	if o := observeArkDetail(mk("GENERATING_COMPLETED", "https://cdn/v.mp4", 5, 1, 2)); o.Points != 3 {
+		t.Fatalf("multiple generations should sum deductPoints: %+v", o)
 	}
 }

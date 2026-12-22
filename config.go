@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -32,6 +33,11 @@ type Config struct {
 	TaskStorePath      string `json:"task_store_path"`       // 任务持久化文件（默认 data/ark_tasks.json）
 	ArkWorkerIntervalS int    `json:"ark_worker_interval_s"` // 后台协调器周期（秒）；0 = 关闭（默认）
 	ArtifactWaitS      int    `json:"artifact_wait_s"`       // 产物闸门：报成功但无产物的最长等待（秒，默认 120）
+	// 产物转存（把上游 video_url 的 mp4 抓回本地，用带签名的自有 URL 交付）
+	ArtifactDir           string `json:"artifact_dir"`             // 存放目录（默认 data/artifacts；填 "-" 关闭转存）
+	ArtifactBaseURL       string `json:"artifact_base_url"`        // 对外下载基址（如 https://seko.1task.cn）；空 = 按创建请求的 scheme+host
+	ArtifactFetchTimeoutS int    `json:"artifact_fetch_timeout_s"` // 单个产物抓取超时（秒，默认 120）
+	ArtifactMaxMB         int    `json:"artifact_max_mb"`          // 单个产物大小上限（MB，默认 512）
 }
 
 func (c *Config) applyDefaults() {
@@ -56,6 +62,15 @@ func (c *Config) applyDefaults() {
 	if c.ArtifactWaitS <= 0 {
 		c.ArtifactWaitS = 120
 	}
+	if c.ArtifactDir == "" {
+		c.ArtifactDir = filepath.Join(filepath.Dir(c.TaskStorePath), "artifacts")
+	}
+	if c.ArtifactFetchTimeoutS <= 0 {
+		c.ArtifactFetchTimeoutS = 120
+	}
+	if c.ArtifactMaxMB <= 0 {
+		c.ArtifactMaxMB = 512
+	}
 }
 
 func (c *Config) PollInterval() time.Duration {
@@ -69,6 +84,13 @@ func (c *Config) ArkWorkerInterval() time.Duration {
 }
 func (c *Config) ArtifactWait() time.Duration {
 	return time.Duration(c.ArtifactWaitS) * time.Second
+}
+func (c *Config) ArtifactFetchTimeout() time.Duration {
+	return time.Duration(c.ArtifactFetchTimeoutS) * time.Second
+}
+func (c *Config) ArtifactEnabled() bool { return c.ArtifactDir != "" && c.ArtifactDir != "-" }
+func (c *Config) ArtifactMaxBytes() int64 {
+	return int64(c.ArtifactMaxMB) << 20
 }
 
 // LoadConfig 读取配置文件；文件不存在时允许完全靠环境变量启动。
@@ -97,6 +119,12 @@ func LoadConfig(path string) (*Config, error) {
 		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
 			cfg.ArkWorkerIntervalS = n
 		}
+	}
+	if v := strings.TrimSpace(os.Getenv("SEKO2API_ARTIFACT_DIR")); v != "" {
+		cfg.ArtifactDir = v
+	}
+	if v := strings.TrimSpace(os.Getenv("SEKO2API_ARTIFACT_BASE_URL")); v != "" {
+		cfg.ArtifactBaseURL = v
 	}
 	if tok := strings.TrimSpace(os.Getenv("SEKO2API_TOKEN")); tok != "" {
 		cfg.Accounts = append(cfg.Accounts, Account{

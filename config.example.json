@@ -18,5 +18,9 @@
   "max_concurrent_per_account": 4,
   "task_store_path": "data/ark_tasks.json",
   "ark_worker_interval_s": 0,
-  "artifact_wait_s": 120
+  "artifact_wait_s": 120,
+  "artifact_dir": "data/artifacts",
+  "artifact_base_url": "",
+  "artifact_fetch_timeout_s": 120,
+  "artifact_max_mb": 512
 }

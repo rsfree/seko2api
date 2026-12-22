@@ -138,36 +138,45 @@ type arkStatusEvent struct {
 // ArkTask 是一条视频任务的持久化记录（id 即对外 cgt-…，upstream_node_id 才是上游节点 id）。
 // 内部字段（prompt / 上游 id / 回调簿记 / 预估积分）不进入对外任务对象；对外只由 renderArkTask 白名单渲染。
 type ArkTask struct {
-	ID                    string           `json:"id"`
-	UpstreamNodeID        string           `json:"upstream_node_id"`
-	Account               string           `json:"account"`
-	KeyFingerprint        string           `json:"key_fingerprint"` // 创建时那把 API Key 的 HMAC 指纹（异步任务与凭证绑定）
-	Model                 string           `json:"model"`           // 客户端请求名（原样回显）
-	UpstreamModel         string           `json:"upstream_model"`
-	Prompt                string           `json:"prompt"`
-	Duration              int              `json:"duration"` // 请求秒数（4–15）
-	Resolution            string           `json:"resolution"`
-	Ratio                 string           `json:"ratio"`
-	ExecutionExpiresAfter int              `json:"execution_expires_after"`
-	SafetyIdentifier      string           `json:"safety_identifier,omitempty"`
-	CallbackURL           string           `json:"callback_url,omitempty"`
-	ServiceTier           string           `json:"service_tier"`
-	Priority              int              `json:"priority"`
-	OutputFormat          string           `json:"output_format"`
-	Draft                 bool             `json:"draft"`
-	Status                string           `json:"status"`
-	Error                 *arkTaskError    `json:"error,omitempty"`
-	VideoURL              string           `json:"video_url,omitempty"`
-	AudioURL              string           `json:"audio_url,omitempty"`
-	DurationActual        float64          `json:"duration_actual,omitempty"`
-	EstimatedPoints       int              `json:"estimated_points,omitempty"`
-	CreatedAt             int64            `json:"created_at"`
-	UpdatedAt             int64            `json:"updated_at"`
-	ArtifactPendingSince  int64            `json:"artifact_pending_since,omitempty"` // 产物闸门：首次「报成功但无产物」的时刻
-	CallbackPushedStatus  string           `json:"callback_pushed_status,omitempty"`
-	CallbackStatus        string           `json:"callback_status,omitempty"` // delivered | failed
-	CallbackAttempts      int              `json:"callback_attempts,omitempty"`
-	StatusHistory         []arkStatusEvent `json:"status_history,omitempty"`
+	ID                    string        `json:"id"`
+	UpstreamNodeID        string        `json:"upstream_node_id"`
+	Account               string        `json:"account"`
+	KeyFingerprint        string        `json:"key_fingerprint"` // 创建时那把 API Key 的 HMAC 指纹（异步任务与凭证绑定）
+	Model                 string        `json:"model"`           // 客户端请求名（原样回显）
+	UpstreamModel         string        `json:"upstream_model"`
+	Prompt                string        `json:"prompt"`
+	Duration              int           `json:"duration"` // 请求秒数（4–15）
+	Resolution            string        `json:"resolution"`
+	Ratio                 string        `json:"ratio"`
+	ExecutionExpiresAfter int           `json:"execution_expires_after"`
+	SafetyIdentifier      string        `json:"safety_identifier,omitempty"`
+	CallbackURL           string        `json:"callback_url,omitempty"`
+	ServiceTier           string        `json:"service_tier"`
+	Priority              int           `json:"priority"`
+	OutputFormat          string        `json:"output_format"`
+	Draft                 bool          `json:"draft"`
+	Status                string        `json:"status"`
+	Error                 *arkTaskError `json:"error,omitempty"`
+	VideoURL              string        `json:"video_url,omitempty"` // 上游原始直链（兜底用；转存成功后不对外暴露）
+	AudioURL              string        `json:"audio_url,omitempty"`
+	DurationActual        float64       `json:"duration_actual,omitempty"`
+	EstimatedPoints       int           `json:"estimated_points,omitempty"`
+	ActualPoints          float64       `json:"actual_points,omitempty"` // 上游实际扣分（deductPoints 汇总；usage.points 的来源）
+	// 产物转存（v0.4）：上游 mp4 抓回本地后，对外 content.video_url 用带签名的自有 URL。
+	PublicBase           string           `json:"public_base,omitempty"` // 创建请求的对外基址（artifact_base_url 为空时用它）
+	ArchivedURL          string           `json:"archived_url,omitempty"`
+	ArtifactBytes        int64            `json:"artifact_bytes,omitempty"`
+	ArtifactSHA256       string           `json:"artifact_sha256,omitempty"`
+	ArtifactStoredAt     int64            `json:"artifact_stored_at,omitempty"`
+	ArtifactAttempts     int              `json:"artifact_attempts,omitempty"`
+	ArtifactLastError    string           `json:"artifact_last_error,omitempty"`
+	CreatedAt            int64            `json:"created_at"`
+	UpdatedAt            int64            `json:"updated_at"`
+	ArtifactPendingSince int64            `json:"artifact_pending_since,omitempty"` // 产物闸门：首次「报成功但无产物」的时刻
+	CallbackPushedStatus string           `json:"callback_pushed_status,omitempty"`
+	CallbackStatus       string           `json:"callback_status,omitempty"` // delivered | failed
+	CallbackAttempts     int              `json:"callback_attempts,omitempty"`
+	StatusHistory        []arkStatusEvent `json:"status_history,omitempty"`
 }
 
 func cloneArkTask(t *ArkTask) *ArkTask {
@@ -187,18 +196,21 @@ func cloneArkTask(t *ArkTask) *ArkTask {
 
 // ArkTaskKeys 是对外任务对象的**白名单**（官方字段集 ∩ 本渠道有真值的字段）。
 // 测试里另有一份硬编码的官方字段全集，白名单必须 ⊆ 它；改这里之前先改测试。
+// usage（v0.4）：上游 deductPoints 观测到才出现（{"points": N}），没观测到整块不给——不编造。
 var ArkTaskKeys = []string{
 	"id", "model", "status", "content", "error",
 	"created_at", "updated_at", "resolution", "ratio", "duration",
 	"framespersecond", "service_tier", "execution_expires_after",
 	"generate_audio", "draft", "priority", "output_format",
-	"safety_identifier",
+	"safety_identifier", "usage",
 }
 
 // renderArkTask 把记录渲染成 canonical 任务对象。规则（video-adapter §2.3 / 实测 2026-11-18）：
 //   - 非终态不带 content（键缺失，不是 null）；成功不出现 error 键；failed / expired 才带 error{code,message}；
 //   - resolution / ratio / duration / framespersecond 只在成功终态回填（实际值）；
-//   - 无值不给键：seed / usage / frames / last_frame_url 本渠道没有真值 ⇒ 整块不出现（不编造）。
+//   - usage：观测到上游 deductPoints 才有（{"points": N}，成功/失败都可能——上游对 TIMEOUT 也照扣）；
+//   - 无值不给键：seed / frames / last_frame_url 本渠道没有真值 ⇒ 整块不出现（不编造）；
+//   - content.video_url：转存成功用带签名的自有 URL（ArchivedURL），否则兜底上游直链。
 func renderArkTask(t *ArkTask) map[string]any {
 	out := map[string]any{
 		"id":                      t.ID,
@@ -218,7 +230,11 @@ func renderArkTask(t *ArkTask) map[string]any {
 	}
 	switch t.Status {
 	case arkStatusSucceeded:
-		out["content"] = map[string]any{"video_url": t.VideoURL}
+		videoURL := t.VideoURL
+		if t.ArchivedURL != "" {
+			videoURL = t.ArchivedURL
+		}
+		out["content"] = map[string]any{"video_url": videoURL}
 		out["resolution"] = t.Resolution
 		out["ratio"] = t.Ratio
 		out["duration"] = t.DurationOut()
@@ -227,6 +243,10 @@ func renderArkTask(t *ArkTask) map[string]any {
 		if t.Error != nil {
 			out["error"] = map[string]any{"code": t.Error.Code, "message": t.Error.Message}
 		}
+	}
+	// usage：上游按积分计费（deductPoints）。只有真实观测到才给，绝不拿预估积分顶替。
+	if t.ActualPoints > 0 {
+		out["usage"] = map[string]any{"points": t.ActualPoints}
 	}
 	return out
 }
@@ -784,6 +804,7 @@ type arkObservation struct {
 	VideoURL string
 	AudioURL string
 	Duration float64
+	Points   float64 // 上游 deductPoints 汇总（0 = 未观测到）
 	Err      *arkTaskError
 }
 
@@ -800,6 +821,12 @@ func observeArkDetail(d *NodeDetail) arkObservation {
 	url := d.Node.GenFileURL
 	audio := d.Node.GenAudioFileURL
 	dur := d.Node.Duration
+	var points float64
+	for _, g := range d.Generations {
+		if g.DeductPoints > 0 {
+			points += g.DeductPoints
+		}
+	}
 	if len(d.Generations) > 0 {
 		g := d.Generations[0]
 		if url == "" {
@@ -813,10 +840,10 @@ func observeArkDetail(d *NodeDetail) arkObservation {
 		}
 	}
 	if strings.TrimSpace(url) != "" {
-		return arkObservation{Status: arkStatusSucceeded, VideoURL: url, AudioURL: audio, Duration: dur}
+		return arkObservation{Status: arkStatusSucceeded, VideoURL: url, AudioURL: audio, Duration: dur, Points: points}
 	}
 	if genFailed(st) {
-		return arkObservation{Status: arkStatusFailed, Err: &arkTaskError{
+		return arkObservation{Status: arkStatusFailed, Points: points, Err: &arkTaskError{
 			Code:    "InternalServiceError",
 			Message: fmt.Sprintf("upstream generation failed (status=%s)", st),
 		}}

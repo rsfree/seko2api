@@ -387,3 +387,21 @@ docs/upstream/seko-nb3-api.md             图片接口逆向记录
 docs/upstream/seko-video-api.md           视频接口逆向记录
 docs/ark-protocol.md                      方舟协议面：映射 / 降级矩阵 / 状态机 / 错误表 / 未做清单
 ```
+
+---
+
+## 8. 发版（GitHub Release 自动化）
+
+`.github/workflows/release.yml` 负责测试、多平台二进制、ghcr 镜像与 GitHub Release。
+
+| 触发 | 行为 |
+|---|---|
+| push `main` | 自动 patch 自增（`vX.Y.Z` → `vX.Y.(Z+1)`）：先把新版本写回 `api.go` 的 `serviceVersion` 并提交 `chore(release)` → `go vet`/`go test` → 构建 5 平台二进制 → 构建镜像并本地冒烟 → 推 ghcr → 打 annotated tag → 建 Release |
+| 人工 push tag `vX.Y.Z` | 不递增：按该 tag 发布；若源码 `serviceVersion` 还没同步到该版本，workflow 会补一次 `chore(release)` 提交并把 tag 前移到该提交 |
+| Actions → Release → Run workflow | `tag` 填已存在的 tag = 补发/重跑该版本（幂等，已存在 Release 只补传附件）；留空 = 按 `main` 最新提交走自动 patch 自增 |
+
+- commit message 含 `[skip release]` 的 push 只跑 resolve + 测试，不发版。
+- Release 附件：`dist/` 里 5 平台二进制（`seko2api_<版本>_<os>_<arch>.tar.gz` / `.zip`）+ `SHA256SUMS`。
+- 容器镜像：`ghcr.io/rsfree/seko2api:<版本>`、`:sha-<7位>`（git tag 带 `v` 前缀，镜像 tag 不带）；当前最大版本才另推 `:latest`，补发旧 tag 不会把 `latest` 倒回去。
+- 冒烟在推镜像之前：起容器 → `/healthz` 版本 == 发布版本 → 无 key `401` → 带 key `/v1/models` 200 且模型齐全 → 伪造签名的 `/files/...` 404。
+- 版本号只存 git tag；源码里的 `serviceVersion` 由 bump 提交写回（`GITHUB_TOKEN` 推送的提交不会触发新 workflow）。

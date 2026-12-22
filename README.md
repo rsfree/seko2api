@@ -363,7 +363,7 @@ go test ./...     # ~4s：图片 size/别名/积分表/多图终态 + 真实加�
 | 方舟面 · 记录清理 | ❌ 未做自动 prune |
 | 多账号 / 积分轮换 / 管理面板 | 多账号轮询已支持；面板、签到、积分对账未做 |
 | 促销到期 | `promoEndAt = 2026-12-22 23:59:59 (+08)`，过期后 `PointsFor` 自动回原价（1K=4/2K=5/4K=10），`usage.points` 以上游 `deductPoints` 为准 |
-| 部署 | 仅本地 `127.0.0.1:8790`；上 `ai-prod`（nginx + `seko.1task.cn`）待用户点头 |
+| 部署 | 已上线 `ai-prod`（`154.40.45.22`，容器回环 `127.0.0.1:39087`）：**https://seko.1task.cn**（宝塔 nginx + Let's Encrypt，部署声明见 `deploy/ai-prod/`） |
 
 ---
 

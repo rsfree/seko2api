@@ -167,6 +167,8 @@ type ArkTask struct {
 	ArchivedURL          string           `json:"archived_url,omitempty"`
 	ArtifactBytes        int64            `json:"artifact_bytes,omitempty"`
 	ArtifactSHA256       string           `json:"artifact_sha256,omitempty"`
+	ArtifactWidth        int              `json:"artifact_width,omitempty"`  // 实测成片显示宽（mp4 tkhd）
+	ArtifactHeight       int              `json:"artifact_height,omitempty"` // 实测成片显示高
 	ArtifactStoredAt     int64            `json:"artifact_stored_at,omitempty"`
 	ArtifactAttempts     int              `json:"artifact_attempts,omitempty"`
 	ArtifactLastError    string           `json:"artifact_last_error,omitempty"`
@@ -196,7 +198,8 @@ func cloneArkTask(t *ArkTask) *ArkTask {
 
 // ArkTaskKeys 是对外任务对象的**白名单**（官方字段集 ∩ 本渠道有真值的字段）。
 // 测试里另有一份硬编码的官方字段全集，白名单必须 ⊆ 它；改这里之前先改测试。
-// usage（v0.4）：上游 deductPoints 观测到才出现（{"points": N}），没观测到整块不给——不编造。
+// usage（v0.4 + v0.5）：上游 deductPoints 观测到才出现 "points"；实测像素可用时再给 "completion_tokens"/"total_tokens"
+// （方舟官方估算公式，带 "estimated":true 标注）；都没有则整块不给——不编造。
 var ArkTaskKeys = []string{
 	"id", "model", "status", "content", "error",
 	"created_at", "updated_at", "resolution", "ratio", "duration",
@@ -208,7 +211,8 @@ var ArkTaskKeys = []string{
 // renderArkTask 把记录渲染成 canonical 任务对象。规则（video-adapter §2.3 / 实测 2026-11-18）：
 //   - 非终态不带 content（键缺失，不是 null）；成功不出现 error 键；failed / expired 才带 error{code,message}；
 //   - resolution / ratio / duration / framespersecond 只在成功终态回填（实际值）；
-//   - usage：观测到上游 deductPoints 才有（{"points": N}，成功/失败都可能——上游对 TIMEOUT 也照扣）；
+//   - usage：观测到上游 deductPoints 才有 "points"（成功/失败都可能——上游对 TIMEOUT 也照扣）；
+//     转存过且解析出实测宽高时另给 completion_tokens = total_tokens（方舟官方估算公式，estimated=true）；
 //   - 无值不给键：seed / frames / last_frame_url 本渠道没有真值 ⇒ 整块不出现（不编造）；
 //   - content.video_url：转存成功用带签名的自有 URL（ArchivedURL），否则兜底上游直链。
 func renderArkTask(t *ArkTask) map[string]any {
@@ -238,17 +242,70 @@ func renderArkTask(t *ArkTask) map[string]any {
 		out["resolution"] = t.Resolution
 		out["ratio"] = t.Ratio
 		out["duration"] = t.DurationOut()
-		out["framespersecond"] = 24 // 实测 480p / 720p 成片均为 24 fps
+		out["framespersecond"] = arkVideoFPS // 实测 480p / 720p 成片均为 24 fps
 	case arkStatusFailed, arkStatusExpired:
 		if t.Error != nil {
 			out["error"] = map[string]any{"code": t.Error.Code, "message": t.Error.Message}
 		}
 	}
-	// usage：上游按积分计费（deductPoints）。只有真实观测到才给，绝不拿预估积分顶替。
-	if t.ActualPoints > 0 {
-		out["usage"] = map[string]any{"points": t.ActualPoints}
+	if u := t.usageOut(); u != nil {
+		out["usage"] = u
 	}
 	return out
+}
+
+// arkVideoFPS 是本渠道实测成片的恒定帧率（480p / 720p 均为 24 fps，mp4 124 帧 / 5.167s）。
+const arkVideoFPS = 24
+
+// ArkTokenDenominator 是方舟官方 token 用量估算公式里的分母：
+//
+//	tokens ≈ (输入视频时长 + 输出视频时长) × 输出宽 × 输出高 × 帧率 / 1024   （纯文生视频：输入视频时长 = 0）
+//
+// 官方口径明确写着「该计算结果为估算值，准确 token 用量以 API 返回的 usage.completion_tokens 为准」。
+const ArkTokenDenominator = 1024
+
+// TokenEstimate 按方舟官方估算公式给出本条成片的 token 估算值：
+//
+//	tokens = 输出宽 × 输出高 × 24 × duration / 1024
+//
+// 数据来源：宽高是**实测**的（转存后解析 mp4 tkhd），帧率 24 是实测常量，duration 取对外回显的整数秒
+// （floor 实际时长，5.167s → 5）。任一缺失（未转存 / 解析失败 / 非成功态）→ 返回 false，不猜数。
+func (t *ArkTask) TokenEstimate() (int, bool) {
+	if t.Status != arkStatusSucceeded || t.ArtifactWidth <= 0 || t.ArtifactHeight <= 0 {
+		return 0, false
+	}
+	d := t.DurationOut()
+	if d <= 0 {
+		return 0, false
+	}
+	tokens := int(math.Round(float64(t.ArtifactWidth) * float64(t.ArtifactHeight) * arkVideoFPS * float64(d) / ArkTokenDenominator))
+	if tokens <= 0 {
+		return 0, false
+	}
+	return tokens, true
+}
+
+// usageOut 组装任务对象的 usage：
+//   - points：上游 deductPoints 的**实测观测**（积分制计费，成功/失败都给）；
+//   - completion_tokens / total_tokens：按方舟官方估算公式算的 token 估算值（视频不统计输入 token ⇒ 二者相等），
+//     只有拿到实测像素（转存 mp4 解析出宽高）才给；
+//   - estimated=true：显式标注 token 是估算值（来源是像素公式，不是上游计量）。
+//
+// 一个都没有（无扣分观测、也没有实测像素）→ 返回 nil，整块 usage 不出现（不编造）。
+func (t *ArkTask) usageOut() map[string]any {
+	u := map[string]any{}
+	if t.ActualPoints > 0 {
+		u["points"] = t.ActualPoints
+	}
+	if tok, ok := t.TokenEstimate(); ok {
+		u["completion_tokens"] = tok
+		u["total_tokens"] = tok
+		u["estimated"] = true
+	}
+	if len(u) == 0 {
+		return nil
+	}
+	return u
 }
 
 // DurationOut 是任务对象里的 duration：成功时取实际时长向下取整（实测 5.167s → 5，与方舟 floor(帧数/24) 同口径），

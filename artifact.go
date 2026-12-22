@@ -140,6 +140,8 @@ func (svc *Service) tryStoreArkArtifact(id string) *ArkTask {
 		cur.ArchivedURL = archiveURL
 		cur.ArtifactBytes = meta.Size
 		cur.ArtifactSHA256 = meta.SHA256
+		cur.ArtifactWidth = meta.Width
+		cur.ArtifactHeight = meta.Height
 		cur.ArtifactStoredAt = now
 		cur.ArtifactLastError = ""
 		return true
@@ -157,6 +159,8 @@ func (svc *Service) tryStoreArkArtifact(id string) *ArkTask {
 type arkArtifactMeta struct {
 	Size   int64
 	SHA256 string
+	Width  int // 实测显示宽（mp4 tkhd；解析失败为 0）
+	Height int
 }
 
 // storeArkArtifact 下载 + 校验 + 原子落盘到 artifactPath(id)。
@@ -237,7 +241,111 @@ func (svc *Service) storeArkArtifact(id, rawURL string) (*arkArtifactMeta, error
 		return nil, fmt.Errorf("rename artifact: %w", err)
 	}
 	cleanup = false
-	return &arkArtifactMeta{Size: n, SHA256: hex.EncodeToString(h.Sum(nil))}, nil
+	meta := &arkArtifactMeta{Size: n, SHA256: hex.EncodeToString(h.Sum(nil))}
+	if f, ferr := os.Open(svc.artifactPath(id)); ferr == nil {
+		meta.Width, meta.Height = probeMP4Dims(f, n)
+		_ = f.Close()
+	}
+	return meta, nil
+}
+
+// ---- mp4 宽高探测（给 usage token 估算提供实测像素） ----
+
+// probeMP4Dims 从 mp4 的 moov → trak → tkhd 里读**显示宽高**（16.16 定点数，取整）。
+// 只认 ISO-BMFF 的标准嵌套（moov/trak 容器，tkhd 叶子），不扫字符串（避免误命中）。
+// 任一环节不合法（截断/非标准/没找到）返回 0, 0 —— 调用方视为「无实测像素」，不猜。
+func probeMP4Dims(r io.ReaderAt, size int64) (int, int) {
+	if r == nil || size < 8 {
+		return 0, 0
+	}
+	return findMP4TkhdDims(r, 0, size, 0)
+}
+
+func findMP4TkhdDims(r io.ReaderAt, start, end int64, depth int) (int, int) {
+	if depth > 4 {
+		return 0, 0
+	}
+	for off := start; off+8 <= end; {
+		b, ok := readMP4Box(r, off, end)
+		if !ok {
+			return 0, 0
+		}
+		switch b.typ {
+		case "tkhd":
+			// 音轨的 tkhd 宽高为 0：跳过，继续找视频轨（后面还有 trak）。
+			if w, h := parseMP4Tkhd(r, b); w > 0 && h > 0 {
+				return w, h
+			}
+		case "moov", "trak":
+			if w, h := findMP4TkhdDims(r, b.off+b.hdr, b.off+b.size, depth+1); w > 0 && h > 0 {
+				return w, h
+			}
+		}
+		off = b.off + b.size
+	}
+	return 0, 0
+}
+
+type mp4Box struct {
+	typ  string
+	off  int64 // box 起点（含头）
+	size int64 // 整盒大小（含头）
+	hdr  int64 // 头长度（8 或 16）
+}
+
+func readMP4Box(r io.ReaderAt, off, end int64) (mp4Box, bool) {
+	if off+8 > end {
+		return mp4Box{}, false
+	}
+	var h [16]byte
+	if _, err := r.ReadAt(h[:8], off); err != nil {
+		return mp4Box{}, false
+	}
+	sz := int64(uint32(h[0])<<24 | uint32(h[1])<<16 | uint32(h[2])<<8 | uint32(h[3]))
+	typ := string(h[4:8])
+	hdr := int64(8)
+	switch sz {
+	case 0: // 延伸到文件尾
+		sz = end - off
+	case 1: // 64 位 largesize
+		if off+16 > end {
+			return mp4Box{}, false
+		}
+		if _, err := r.ReadAt(h[8:16], off+8); err != nil {
+			return mp4Box{}, false
+		}
+		var ls uint64
+		for _, c := range h[8:16] {
+			ls = ls<<8 | uint64(c)
+		}
+		sz = int64(ls)
+		hdr = 16
+	}
+	if sz < hdr || off+sz > end {
+		return mp4Box{}, false
+	}
+	return mp4Box{typ: typ, off: off, size: sz, hdr: hdr}, true
+}
+
+// parseMP4Tkhd 读 tkhd 的 width/height：v0 在载荷偏移 76..84，v1 在 88..96（16.16 定点，取高 16 位）。
+func parseMP4Tkhd(r io.ReaderAt, b mp4Box) (int, int) {
+	payload := b.size - b.hdr
+	if payload < 84 {
+		return 0, 0
+	}
+	var buf [96]byte
+	n, _ := r.ReadAt(buf[:], b.off+b.hdr)
+	wOff := 76
+	if buf[0] == 1 {
+		wOff = 88
+	}
+	if wOff+8 > n {
+		return 0, 0
+	}
+	u32 := func(p []byte) uint32 { return uint32(p[0])<<24 | uint32(p[1])<<16 | uint32(p[2])<<8 | uint32(p[3]) }
+	w := int(u32(buf[wOff:wOff+4]) >> 16)
+	h := int(u32(buf[wOff+4:wOff+8]) >> 16)
+	return w, h
 }
 
 // isISOBaseMediaHead：ISO-BMFF 文件 offset 4..8 是 box 类型（常见首 box：ftyp/moov/mdat/free/skip/wide）。

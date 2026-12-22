@@ -78,9 +78,10 @@
 | `content.video_url` | **仅 `succeeded`** | 转存成功后是自有签名 URL `{base}/files/{id}/{sig}/video.mp4`（§5.1）；抓取失败/关闭转存时兜底上游 `genFileUrl` 直链 |
 | `resolution` `ratio` `duration` `framespersecond` | **仅 `succeeded`** | 请求档位 / 实际时长 `floor(5.167)=5`（int）/ `24`（实测 480p/720p 均 24fps） |
 | `error{code,message}` | **仅 `failed` / `expired`** | 见 §4；成功与非终态**没有这个键**（不是 `null`） |
-| `usage` | 观测到上游 `generations[].deductPoints` 才有 | `{"points": <数>}`（上游积分，可小数；成功 **和失败** 都可能出现——上游对 `TIMEOUT` 也照扣）。未观测到整块不出现，**绝不拿预估积分顶替**；不伪造 `completion_tokens` / `total_tokens` |
+| `usage` | `points`：观测到上游 `generations[].deductPoints` 才有；`completion_tokens`/`total_tokens`：成功且转存后解析出实测宽高才有（见 §5.2） | `points`（上游积分，可小数；成功 **和失败** 都可能出现——上游对 `TIMEOUT` 也照扣）＋ `completion_tokens` = `total_tokens`（方舟官方估算公式）＋ `estimated: true`。两样都没有则整块不出现，**绝不拿预估顶替** |
 
-**永不出现**（不编造）：`seed`、`frames`、`content.last_frame_url`、`tools`、`draft_task_id`、`completion_tokens`。内部字段（prompt、上游 nodeId、上游直链、回调簿记、产物元数据）不进响应体。
+**永不出现**（不编造）：`seed`、`frames`、`content.last_frame_url`、`tools`、`draft_task_id`。内部字段（prompt、上游 nodeId、上游直链、回调簿记、产物元数据）不进响应体。
+`usage.tool_usage` 也不出现（没开联网搜索，不是 0）。
 
 **六态归一**（`observeArkDetail`）：
 
@@ -155,13 +156,41 @@
 | 关闭 | `artifact_dir: "-"` → 不转存，`video_url` 恒为上游直链 |
 | 运维注意 | 文件无自动清理（同任务记录保留策略）；`data/artifacts/` 已在 `.gitignore` |
 
+### 5.2 token 估算（v0.5，`usage.completion_tokens` / `total_tokens`）
+
+方舟按 token 计费、Seko 按积分计费，两者没有固定汇率（本渠道 480p = 1 分/秒 ↔ 9,720 tok/s，720p = 2 分/秒 ↔ 24,192 tok/s）。
+所以不拿积分换 token，而是照**方舟官方 token 用量估算公式**、用**这条成片自己的实测规格**算：
+
+```
+tokens = (输入视频时长 + 输出视频时长) × 输出宽 × 输出高 × 帧率 / 1024      （官方口径：估算值，以 API 返回的 completion_tokens 为准）
+本渠道纯文生视频：输入视频时长 = 0，帧率 = 24（实测 480p/720p 均 24fps），输出时长 = 对外回显的 duration（整数秒，floor 实际时长）
+```
+
+| 项 | 取值 / 来源 |
+|---|---|
+| 输出宽高 | **实测**：转存落盘后解析 mp4 的 `moov → trak → tkhd`（16.16 定点，取高 16 位；v0/v1 都支持，跳过宽高为 0 的音轨）；结果记在记录里 `artifact_width` / `artifact_height`（内部字段） |
+| 帧率 | 24（`arkVideoFPS` 常量，实测 480p/720p 均为 24fps） |
+| 输出时长 | `DurationOut()`（即任务对象里的 `duration`，5.167s → 5） |
+| 何时出现 | 仅 `succeeded` 且 `artifact_width/height > 0`（= 转存成功且解析出尺寸）。没转存 / 解析失败 / 关闭转存（`artifact_dir: "-"`）→ **不给 token 字段**，只有 `points` |
+| 标注 | 同块带 `"estimated": true` —— token 是**估算值**，不是上游计量；`points` 才是上游实扣 |
+| 其他字段 | `total_tokens == completion_tokens`（视频不统计输入 token）；不给 `tool_usage`（无联网搜索） |
+
+实测锚点（2026-12-22 两条真实成片，ffprobe 对拍）：
+
+| 档位 | 实测像素 | 每秒 tokens | 5s tokens | 同档 Ark 16:9 参考（官方表） |
+|---|---|---|---|---|
+| 480p | 864×480 | 9,720 | **48,600** | 864×496 → 50,220 |
+| 720p | 1344×768 | 24,192 | **120,960** | 1280×720 → 108,000 |
+
+（Seko 的 720p 像素比 Ark 同档多 12%，480p 少 0.7%；数字对不上是正常的——公式一样，像素不同。）
+
 ## 6. 明确未做 / 未取证
 
 | 项 | 现状 |
 |---|---|
 | 参考素材（`reference_image` / `reference_video` / `reference_audio` / 首尾帧 / 编辑 / 延长 / 样片） | ❌ 未打通：`referenceNodes` 需要画布素材节点（上传链路未逆向）→ 全部 400 UnsupportedParameter |
 | 产物转存（rehost） | ✅ v0.4：成功即抓回本地，`video_url` 为带签名的自有 URL（§5.1）；上游直链寿命仍未取证（现状只是兜底） |
-| `usage` | ✅ v0.4：`{"points": N}`，来源是上游 `generations[].deductPoints` 实测观测（成功/失败都给）；❌ 不做 token 当量换算（积分≠token，不造假数）；`estimated_points` 只在 dry-run 与内部记录出现 |
+| `usage` | ✅ v0.4 `points`（上游实扣，成功/失败都给）＋ v0.5 `completion_tokens`/`total_tokens`（方舟官方公式、实测像素、`estimated:true` 标注）；❌ 不做积分↔token 汇率换算（无固定汇率）；`estimated_points` 只在 dry-run 与内部记录出现 |
 | `cancelled` / `queued` | 不产生（见 §3）；`DELETE` 只删终态记录 |
 | 记录自动清理 | ❌ 未做 prune（保留时间超过 7 天，满足"7 天内可查"） |
 | 1080p / 2k / 4k | ❌ 需付费会员，当前 FREE 账号 400 |
@@ -179,4 +208,5 @@
 - HTTP 全链路（假 Seko）：创建只回 `id`；running→succeeded；终态不再调上游；跨 key 404 且上游零新增调用；dry-run 零调用零落库；DELETE 规则；列表过滤/分页/凭证隔离；重启后（新 Service 同库）终态可读且非终态继续推进；上游错误 8 种 → 方舟信封且不泄上游原文；积分不足 429 + Retry-After 且不提交；观测期 5xx 不污染状态；过期 `expired`。
 - 回调：回调体 == 查询响应体（reflect.DeepEqual）；同状态只推一次；500,500,200 → 3 次 delivered；一直 500 → 3 次 failed；`arkWorkerTick` 无人 GET 也能推进并推送；SSRF 守卫拒绝 loopback/private/CGNAT。
 - 响应样本经 `video-adapter` 技能自带 JSON Schema（Draft 2020-12：`videoTask` / `createResponse` / `error` / `taskListResponse`）校验通过。
+- token 估算（`artifact_test.go`）：`probeMP4Dims`（v0/v1 tkhd、跳过零尺寸音轨、截断/垃圾输入返回 0,0）；公式数值 1344×768→120,960、864×480→48,600、10s 翻倍；无像素/非成功态不出估算；`usage` 仅 points 时单键、带像素时 4 键且 `estimated:true`、JSON 为整数；480p 假 mp4 走完整 HTTP 链路得 `completion_tokens=48600`。
 - 产物转存 / usage（`artifact_test.go`，假 mp4 服务 + 假 Seko）：签名 URL 形状与 `video_url` 切换、落盘字节与 sha256、`Range` 206 与 `ETag`、错签名/错文件名/未转存/已删 404；HTML 错误页 / 500 / 空体 / 超限 → 拒绝落盘并回退上游直链 + 计数重试 + 5 次封顶；`artifact_dir="-"` 关闭时恒上游直链且零下载；`DELETE` 删文件且 URL 即 404；`X-Forwarded-Proto` 基址派生与 `artifact_base_url` 覆盖；协调器补抓；`deductPoints` → `usage.points`（成功/失败/多代求和）；白名单含 `usage` 且无观测时杜绝伪造。

@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -21,8 +22,44 @@ import (
 	"time"
 )
 
-// mp4Stub 是最小 ISO-BMFF 头（offset 4 = "ftyp"）+ 可校验的负载字节。
-var mp4Stub = append([]byte{0, 0, 0, 0x18, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm', 0, 0, 0, 0}, []byte("seko2api-artifact-test-payload")...)
+// writeBox 追加一个 ISO-BMFF 盒（4 字节大端长度 + 4 字节类型 + 载荷）。
+func writeBox(b *bytes.Buffer, typ string, payload []byte) {
+	var sz [4]byte
+	n := uint32(8 + len(payload))
+	sz[0], sz[1], sz[2], sz[3] = byte(n>>24), byte(n>>16), byte(n>>8), byte(n)
+	b.Write(sz[:])
+	b.WriteString(typ)
+	b.Write(payload)
+}
+
+func putBE32(p []byte, v uint32) {
+	p[0], p[1], p[2], p[3] = byte(v>>24), byte(v>>16), byte(v>>8), byte(v)
+}
+
+// buildMP4Stub 生成结构合法的最小 mp4：ftyp + moov(trak(tkhd w×h)) + 可校验负载。
+// w/h <= 0 时写出「无尺寸」轨（tkhd 宽高为 0，等同音轨）。
+func buildMP4Stub(w, h int) []byte {
+	var tkhd []byte
+	if w <= 0 || h <= 0 {
+		tkhd = make([]byte, 84) // 全 0：宽高为 0
+	} else {
+		tkhd = make([]byte, 84)
+		putBE32(tkhd[76:80], uint32(w)<<16)
+		putBE32(tkhd[80:84], uint32(h)<<16)
+	}
+	var trakPayload bytes.Buffer
+	writeBox(&trakPayload, "tkhd", tkhd)
+	var moovPayload bytes.Buffer
+	writeBox(&moovPayload, "trak", trakPayload.Bytes())
+	var b bytes.Buffer
+	writeBox(&b, "ftyp", []byte("isom\x00\x00\x00\x00isommp41"))
+	writeBox(&b, "moov", moovPayload.Bytes())
+	b.WriteString("seko2api-artifact-test-payload")
+	return b.Bytes()
+}
+
+// mp4Stub 是默认的合法 mp4 桩（实测 720p 尺寸 1344×768 → 5s 估算 120,960 tokens）。
+var mp4Stub = buildMP4Stub(1344, 768)
 
 const (
 	mp4ModeOK = iota
@@ -123,9 +160,21 @@ func TestArtifactRehostLifecycle(t *testing.T) {
 	if strings.Contains(videoURL, mp4srv.URL) || strings.Contains(videoURL, "127.0.0.1") {
 		t.Fatalf("archived URL must not leak upstream host: %q", videoURL)
 	}
-	// usage.points 来自上游 generations[].deductPoints
-	if u, ok := obj["usage"].(map[string]any); !ok || u["points"] != float64(10) {
+	// usage：points=上游实扣（deductPoints）；completion_tokens/total_tokens=方舟估算公式（实测像素 1344×768，5s）
+	u, ok := obj["usage"].(map[string]any)
+	if !ok || u["points"] != float64(10) {
 		t.Fatalf("usage.points wrong: %v", obj["usage"])
+	}
+	// 1344 * 768 * 24 * 5 / 1024 = 120,960
+	if u["completion_tokens"] != float64(120960) || u["total_tokens"] != float64(120960) {
+		t.Fatalf("token estimate wrong: %v (want 120960/120960)", u)
+	}
+	if u["estimated"] != true {
+		t.Fatalf("token estimate must be flagged estimated=true: %v", u)
+	}
+	tsk0, _ := svc.ark.Get(id)
+	if tsk0.ArtifactWidth != 1344 || tsk0.ArtifactHeight != 768 {
+		t.Fatalf("artifact dims not recorded: %dx%d", tsk0.ArtifactWidth, tsk0.ArtifactHeight)
 	}
 	if obj["duration"] != float64(5) {
 		t.Fatalf("duration should still be floor(5.167)=5: %v", obj["duration"])
@@ -314,6 +363,9 @@ func TestArtifactRehostDisabled(t *testing.T) {
 	if u, _ := obj["usage"].(map[string]any); u["points"] != float64(10) {
 		t.Fatalf("usage must work independently of rehost: %v", obj["usage"])
 	}
+	if u, _ := obj["usage"].(map[string]any); len(u) != 1 {
+		t.Fatalf("without artifact dims usage must be points-only (no guessed tokens): %v", obj["usage"])
+	}
 }
 
 func TestArtifactDeleteRemovesFileAndURL(t *testing.T) {
@@ -425,4 +477,148 @@ func minInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+// ---- token 估算（v0.5）：方舟官方估算公式，宽高取自实测 mp4 ----
+
+func TestProbeMP4Dims(t *testing.T) {
+	cases := []struct {
+		name string
+		file []byte
+		w, h int
+	}{
+		{"720p v0", buildMP4Stub(1344, 768), 1344, 768},
+		{"480p v0", buildMP4Stub(864, 480), 864, 480},
+		{"zero-size track only", buildMP4Stub(0, 0), 0, 0},
+		{"garbage", []byte("not an mp4 at all, just text padding padding"), 0, 0},
+	}
+	for _, c := range cases {
+		w, h := probeMP4Dims(bytes.NewReader(c.file), int64(len(c.file)))
+		if w != c.w || h != c.h {
+			t.Fatalf("%s: got %dx%d want %dx%d", c.name, w, h, c.w, c.h)
+		}
+	}
+}
+
+// buildMP4TwoTracks 写一条「音轨（尺寸 0）在前、视频轨（w×h）在后」的桩：验证会跳过零尺寸轨。
+func buildMP4TwoTracks(w, h int) []byte {
+	var trakPayloads [][]byte
+	for _, d := range [][2]int{{0, 0}, {w, h}} {
+		tk := make([]byte, 84)
+		if d[0] > 0 && d[1] > 0 {
+			putBE32(tk[76:80], uint32(d[0])<<16)
+			putBE32(tk[80:84], uint32(d[1])<<16)
+		}
+		var tp bytes.Buffer
+		writeBox(&tp, "tkhd", tk)
+		trakPayloads = append(trakPayloads, tp.Bytes())
+	}
+	var moov bytes.Buffer
+	for _, tp := range trakPayloads {
+		writeBox(&moov, "trak", tp)
+	}
+	var b bytes.Buffer
+	writeBox(&b, "ftyp", []byte("isom\x00\x00\x00\x00isommp41"))
+	writeBox(&b, "moov", moov.Bytes())
+	return b.Bytes()
+}
+
+// buildMP4TkhdV1 写 version=1 的 tkhd（载荷 96 字节，宽高偏移 88..96）。
+func buildMP4TkhdV1(w, h int) []byte {
+	tk := make([]byte, 96)
+	tk[0] = 1
+	putBE32(tk[88:92], uint32(w)<<16)
+	putBE32(tk[92:96], uint32(h)<<16)
+	var tp bytes.Buffer
+	writeBox(&tp, "tkhd", tk)
+	var moov bytes.Buffer
+	writeBox(&moov, "trak", tp.Bytes())
+	var b bytes.Buffer
+	writeBox(&b, "ftyp", []byte("isom\x00\x00\x00\x00isommp41"))
+	writeBox(&b, "moov", moov.Bytes())
+	return b.Bytes()
+}
+
+func TestProbeMP4DimsVariants(t *testing.T) {
+	f := buildMP4TwoTracks(864, 480)
+	if w, h := probeMP4Dims(bytes.NewReader(f), int64(len(f))); w != 864 || h != 480 {
+		t.Fatalf("two-track stub: got %dx%d want 864x480", w, h)
+	}
+	f1 := buildMP4TkhdV1(1344, 768)
+	if w, h := probeMP4Dims(bytes.NewReader(f1), int64(len(f1))); w != 1344 || h != 768 {
+		t.Fatalf("tkhd v1 stub: got %dx%d want 1344x768", w, h)
+	}
+	// 截断的文件不能崩、不能瞎猜
+	if w, h := probeMP4Dims(bytes.NewReader(f[:20]), 20); w != 0 || h != 0 {
+		t.Fatalf("truncated file should yield 0x0, got %dx%d", w, h)
+	}
+}
+
+func TestArkTokenEstimateRules(t *testing.T) {
+	base := func(w, h int) *ArkTask {
+		return &ArkTask{ID: "cgt-20261222080000-abcde", Model: "seko-video-2.0", Status: arkStatusSucceeded,
+			Duration: 5, DurationActual: 5.167, Resolution: "720p", Ratio: "16:9",
+			ArtifactWidth: w, ArtifactHeight: h, ActualPoints: 10, ExecutionExpiresAfter: 172800, ServiceTier: "default", OutputFormat: "mp4"}
+	}
+	// 官方估算公式：(0 + 5) × 1344 × 768 × 24 / 1024 = 120,960
+	if tok, ok := base(1344, 768).TokenEstimate(); !ok || tok != 120960 {
+		t.Fatalf("1344x768 5s: got %d ok=%v want 120960", tok, ok)
+	}
+	// 480p 实测 864×480：864×480×24×5/1024 = 48,600
+	if tok, ok := base(864, 480).TokenEstimate(); !ok || tok != 48600 {
+		t.Fatalf("864x480 5s: got %d ok=%v want 48600", tok, ok)
+	}
+	// duration 用对外回显的整数秒（floor 5.167 = 5）；10 秒翻倍
+	t10 := base(1344, 768)
+	t10.Duration = 10
+	t10.DurationActual = 10.2
+	if tok, _ := t10.TokenEstimate(); tok != 241920 {
+		t.Fatalf("10s should double tokens: got %d want 241920", tok)
+	}
+	// 没有实测像素 → 不猜
+	if _, ok := base(0, 0).TokenEstimate(); ok {
+		t.Fatal("no dims must not yield a token estimate")
+	}
+	// 非成功态不给 token 估算（失败/运行中就算残留宽高也不估）
+	for _, st := range []string{arkStatusRunning, arkStatusFailed, arkStatusExpired} {
+		x := base(1344, 768)
+		x.Status = st
+		if _, ok := x.TokenEstimate(); ok {
+			t.Fatalf("status=%s must not yield a token estimate", st)
+		}
+	}
+	// 只有 points、没有像素 → usage 只有 points 一个键（不编造 tokens）
+	noDims := base(0, 0)
+	u := noDims.usageOut()
+	if len(u) != 1 || u["points"] != 10.0 {
+		t.Fatalf("points-only usage wrong: %v", u)
+	}
+	// 两者都有 → 4 个键，tokens 相等且 estimated=true
+	full := renderArkTask(base(1344, 768))
+	fu, _ := full["usage"].(map[string]any)
+	if len(fu) != 4 || fu["completion_tokens"] != 120960 || fu["total_tokens"] != 120960 || fu["estimated"] != true || fu["points"] != 10.0 {
+		t.Fatalf("full usage wrong: %v", fu)
+	}
+	// JSON 里是整数
+	raw, _ := json.Marshal(full)
+	if !strings.Contains(string(raw), `"completion_tokens":120960`) || !strings.Contains(string(raw), `"total_tokens":120960`) {
+		t.Fatalf("tokens must serialize as JSON integers: %s", raw)
+	}
+}
+
+func TestArtifactTokenEstimateFrom480pStub(t *testing.T) {
+	f := newFakeSeko(t)
+	svc := newArtifactSvc(t, f)
+	mp4srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/mp4")
+		_, _ = w.Write(buildMP4Stub(864, 480))
+	}))
+	defer mp4srv.Close()
+	id := arkCreateOK(t, svc, "k1", "")
+	f.setDetailWithPoints("GENERATING_COMPLETED", mp4srv.URL+"/v.mp4", 5.167, 5)
+	obj := decodeObj(t, arkDo(t, svc, http.MethodGet, "/api/v3/contents/generations/tasks/"+id, "", "k1", nil))
+	u, _ := obj["usage"].(map[string]any)
+	if u["completion_tokens"] != float64(48600) || u["total_tokens"] != float64(48600) || u["points"] != float64(5) || u["estimated"] != true {
+		t.Fatalf("480p usage wrong: %v", u)
+	}
 }

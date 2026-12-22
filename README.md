@@ -240,7 +240,7 @@ curl http://127.0.0.1:8790/api/v3/contents/generations/tasks/cgt-20261222080000-
 ```json
 {"id":"cgt-…","model":"seko-video-2.0","status":"succeeded",
  "content":{"video_url":"https://seko.1task.cn/files/cgt-…/<sig>/video.mp4"},
- "usage":{"points":10},
+ "usage":{"points":10,"completion_tokens":120960,"total_tokens":120960,"estimated":true},
  "created_at":1797881188,"updated_at":1797881234,
  "resolution":"720p","ratio":"16:9","duration":5,"framespersecond":24,
  "service_tier":"default","execution_expires_after":172800,
@@ -249,8 +249,10 @@ curl http://127.0.0.1:8790/api/v3/contents/generations/tasks/cgt-20261222080000-
 
 - 非终态**没有** `content` / `error` / `duration` 等键（键缺失，不是 `null`）；`error{code,message}` 仅 `failed` / `expired`；`succeeded` 没有 `error` 键。
 - `duration` 是实际时长 `floor(秒)`（5.167 → 5），JSON 整数。**不编造** `seed` / `frames` / `completion_tokens`。
-- **`usage`（v0.4）**：`{"points": N}`，来源是上游 `generations[].deductPoints` 的**实测观测**（成功/失败都给——上游对 `TIMEOUT` 也照扣）；没观测到就整块不出现，**绝不拿预估积分顶替**。
+- **`usage`（v0.4 + v0.5）**：`points` = 上游 `generations[].deductPoints` 的**实测观测**（成功/失败都给——上游对 `TIMEOUT` 也照扣）；`completion_tokens` = `total_tokens` = 按**方舟官方估算公式** `宽×高×24×duration/1024` 用**实测像素**（转存 mp4 解析 tkhd：480p=864×480、720p=1344×768）算的 **token 估算值**，带 `"estimated": true`。两者都没观测到则整块不出现，**绝不拿预估顶替**：
+  `{"points": 10, "completion_tokens": 120960, "total_tokens": 120960, "estimated": true}`（720p·5s 实测值）。没转存/解析不出宽高 → 只有 `points`；`usage.tool_usage` 不给。
 - **产物转存（v0.4）**：`succeeded` 时把上游 mp4 抓回 `artifact_dir/<id>.mp4`（校验 HTTP 200 / 非空 / ≤ `artifact_max_mb` / ISO-BMFF 头），`content.video_url` 切换为 `{artifact_base_url}/files/{id}/{sig}/video.mp4`（签名即凭证，不收 API Key；支持 Range/ETag）。抓取失败**不改任务状态**，`video_url` 兜底上游直链，后续 GET / 协调器最多补抓 5 次；`artifact_dir: "-"` 关闭转存。`DELETE` 任务时文件一并删除。
+- **token 估算（v0.5）**：方舟口径 `tokens ≈ (0+输出时长秒) × 宽 × 高 × 帧率 / 1024`，宽高取成片实测（mp4 tkhd），帧率 24，时长取回显 `duration`。参考值：480p·5s = **48,600**、720p·5s = **120,960**（每多 1 秒 +9,720 / +24,192）。积分与 token 无固定汇率（480p 1 分/秒、720p 2 分/秒），所以按像素公式估算而不是拿积分换算。
 - **产物闸门**：上游报 `GENERATING_COMPLETED` 但没 `genFileUrl` → 继续 `running`，超 `artifact_wait_s`（默认 120s）判 `failed` + `ArtifactMissing`；反过来「非终态但已有 `genFileUrl`」→ 直接 `succeeded`；未知状态词 → 收敛 `running`。
 - **错误信封** `{"error":{"code","message","type","param?"}}`：400 `InvalidParameter(.UnsupportedParameter)` / `MissingParameter`；401 `AuthenticationError`；404 `InvalidEndpointOrModel.NotFound`（模型）/ `InvalidEndpoint.NotFound`（任务或跨 API Key）；429 `QuotaExceeded`（积分不足，带 `Retry-After: 60`）/ `RateLimitExceeded.EndpointRPMExceeded`；502 `upstream_authentication_failed`（自造码，上游凭证失效）；500 `InternalServiceError`；504 `RequestTimeout`。
 - **dry-run**：`X-Avm-Dry-Run: 1`（或 `X-Dry-Run: 1`）→ 回 `{dry_run:true,billed:false,canonical{…},upstream{method,path,payload},estimated_points,warnings[]}`，**不调上游、不落任务、不扣积分**。
@@ -356,7 +358,7 @@ go test ./...     # ~4s：图片 size/别名/积分表/多图终态 + 真实加�
 | 方舟协议面（`/api/v3/…`） | ✅ 创建/查询/列表/DELETE/回调/dry-run；任务持久化（文件）、凭证绑定、六态归一、错误信封 |
 | 方舟面 · 参考素材（image/video/audio/draft_task） | ❌ 400 UnsupportedParameter（`referenceNodes` 需画布素材节点，未打通） |
 | 方舟面 · 产物转存 | ✅ v0.4：成功即抓回本地，`video_url` 为自带签名 URL（`/files/{id}/{sig}/video.mp4`）；失败兜底上游直链、最多重试 5 次 |
-| 方舟面 · `usage` | ✅ v0.4：`{"points": N}`（上游 `deductPoints` 实测观测）；不做积分→token 换算 |
+| 方舟面 · `usage` | ✅ v0.4 `points`（上游实扣）＋ v0.5 `completion_tokens`/`total_tokens`（方舟公式估算，`estimated:true`）；❌ 不做积分↔token 汇率换算 |
 | 方舟面 · 产物文件清理 | ❌ 未做自动清理（`DELETE` 任务会删文件；其余按记录保留策略人工清） |
 | 方舟面 · 记录清理 | ❌ 未做自动 prune |
 | 多账号 / 积分轮换 / 管理面板 | 多账号轮询已支持；面板、签到、积分对账未做 |

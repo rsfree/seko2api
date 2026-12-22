@@ -32,7 +32,7 @@ curl -s --noproxy '*' http://127.0.0.1:39087/healthz   # 存活（恒 200；含�
 
 ```bash
 cd /opt/seko2api
-sed -i 's/^SEKO2API_IMAGE_TAG=.*/SEKO2API_IMAGE_TAG=0.5.5/' .env
+sed -i 's/^SEKO2API_IMAGE_TAG=.*/SEKO2API_IMAGE_TAG=0.5.6/' .env
 docker compose pull && docker compose up -d
 curl -s --noproxy '*' http://127.0.0.1:39087/healthz
 ```

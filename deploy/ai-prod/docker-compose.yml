@@ -14,7 +14,7 @@ name: seko2api
 
 services:
   seko2api:
-    image: ghcr.io/rsfree/seko2api:${SEKO2API_IMAGE_TAG:-0.5.5}
+    image: ghcr.io/rsfree/seko2api:${SEKO2API_IMAGE_TAG:-0.5.6}
     container_name: seko2api
     restart: unless-stopped
     user: "65532:65532"

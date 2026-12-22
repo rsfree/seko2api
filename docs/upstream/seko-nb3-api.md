@@ -144,7 +144,7 @@ wasm 内部（Rust 编译，`aes-0.8.4` + `rsa-0.9.9` + `base64-0.22.1` + `num-b
 | `resolutionType` | int | 分辨率 id：`2`=1K · `3`=2K · `4`=3K · `5`=4K；NB3 支持 `[2,3,5]`，默认 `2` |
 | `count` | int | 一次出几张：`1` / `2` / `4`（NB3 `supportGenerationLimits=[1,2,4]`） |
 | `refNodeIds` | string[] | 参考图节点 id（画布上已存在的 `IMAGE` 节点，含上传节点与生成结果节点）；文生图传 `[]`。单张 = 图生图，多张 = 多图参考（顺序即参考顺序，实测 2026-12-22，见 §4.4） |
-| `backgroundType` | int? | 可选：`1` auto · `2` opaque · `3` transparent（NB3 默认 1） |
+| `backgroundType` | int? | 可选：`1` auto(自动) · `2` opaque(保留背景，出 JPEG RGB) · `3` transparent(透明背景，出 **PNG RGBA**，URL 后缀 `.png`)；NB3 默认 1。见 §4.5 |
 
 响应（信封 `{code,msg,data}`）：
 
@@ -229,6 +229,23 @@ wasm 内部（Rust 编译，`aes-0.8.4` + `rsa-0.9.9` + `base64-0.22.1` + `num-b
 `{bizId:"",filePath:"",imageModel:"",nodeType:"IMAGE",prompt:"",storyId:"",visionRatioId:1}`（加密）→ `data.canvasId`；
 本服务仍只用已有画布（`canvasFor`）。
 
+### 4.5 背景三档：`backgroundType` 1/2/3（2026-12-22 实测）
+
+站点 `imageBackgroundTypes`：`1=auto(自动) · 2=opaque(保留背景) · 3=transparent(透明背景)`；NB3 `supportImageBackgroundType=[1,2,3]`。
+
+同一 prompt（`a cute cartoon shiba inu sitting and smiling, die-cut sticker style, bold clean outlines, flat colors`），`1:1 · 1K · n=1`：
+
+| `backgroundType` | 产物 | 实测 | 说明 |
+|---|---|---|---|
+| `3` transparent | **PNG RGBA**（1024×1024，alpha=0 约 60%，四角全透明） | 15.0s / 扣 1 分 | `genFileUrl` 后缀 `.png`；主体被抠出，贴纸白边保留 |
+| `2` opaque | **JPEG RGB**（1024×1024，纯色不透明背景） | 13.4s / 扣 1 分 | `genFileUrl` 后缀 `.jpg` |
+| `1` auto | 模型决定：本次贴纸 prompt 也出了 **PNG RGBA**（透明）；普通 prompt（如风景）出 JPEG | 15.2s / 扣 1 分 | 想强制透明必须显式传 `3` |
+
+注意：
+- 输出后缀随背景变化（`.png` / `.jpg`），客户端不要假定 `0.jpg`；本服务 `size` 探测同时支持 JPEG/PNG/WebP 文件头。
+- 透明背景曾出现不稳定样本：03:16 那次 `3:4·1K·transparent`（+`b64_json`）上游约 300s 判 `TIMEOUT`、扣 1 分不退；同日 20:59 `1:1·1K·transparent` 15s 成功。建议透明图用 `1:1`、`response_format=url`。
+- 参考图 + `backgroundType` 组合（`transparent` / `opaque` / 不传）在 21:03~21:07 连续 5 次实测均 `GENERATING_FAILED`（约 26~30s，未实际扣分；同一批请求在两个账号、URL 与 data URL 参考图、以及不传 background 的对照上都失败），而同时刻纯文生图正常、20:37~20:52 参考图路径也正常 ⇒ 判定为上游参考图/编辑通道的瞬时故障，不是 `backgroundType` 与参考图不兼容的结论。语义（参考图下「保留背景」是否锁原背景）待上游恢复后补测。
+
 ---
 
 ## 5. 模型与计费（stories/settings 解密值）
@@ -293,3 +310,5 @@ wasm 内部（Rust 编译，`aes-0.8.4` + `rsa-0.9.9` + `base64-0.22.1` + `num-b
 | 20:38 | 参考图链路取证：`/guodong-api/resource/oss/upload`（multipart）→ `POST /seko-api/seko-canvas/v1/canvas-node` → `refNodeIds` | 上传/建节点均成功，上传节点 `genType=IMAGE_UPLOAD` 不扣分 |
 | 20:40 | 单图参考（图生图）：柴犬海滩图 → 橘猫戴墨镜 | 15.7s，-1 分，构图保留 ✓ |
 | 20:43 | 多图参考（2 张）：柴犬图 + 抹茶拿铁图 → 同一场景 | 24.6s，-1 分，两元素均进入 ✓ |
+| 20:59 | `size` 4 连：1K / 4K / 21:9 / 1344×756 | 1024²(1分) / 4096²(4分) / 1493×640(1分) / 1344×756 exact(1分) |
+| 21:02 | 背景三档（柴犬贴纸 prompt，1:1·1K）：transparent / opaque / auto | PNG RGBA 15.0s / JPEG 13.4s / auto 也出透明 PNG 15.2s，各 1 分 |

@@ -412,11 +412,26 @@ func (s *Seko) NodeDetail(ctx context.Context, acc *Account, nodeID string) (*No
 
 func genCompleted(st string) bool { return st == "GENERATING_COMPLETED" }
 
+// genFailed 判定上游节点/子生成是否已进入**失败终态**。
+//
+// 上游 genStatus 枚举（前端 useCharacterStore 解出）：
+//
+//	瞬态：GENERATING · INITIALIZATION · ALGO_GENERATION
+//	成功：GENERATING_COMPLETED（另有 SUCCESS）
+//	失败：GENERATING_CANCEL · GENERATING_FAILED · HUMAN_RISK · INSUFFICIENT_POINTS ·
+//	      LIP_SYNC_REJECTED · RISK_DERIVATIVE · RISK_REJECTED · TIMEOUT
+//
+// 实测（2026-12-22）：NB3 透明背景任务在约 5 分钟后被上游标为 TIMEOUT（积分照扣），
+// 必须当终态处理；HUMAN_RISK / INSUFFICIENT_POINTS / RISK_DERIVATIVE 不在
+// FAIL/ERROR/CANCEL/REJECT/TIMEOUT 关键字里，若不显式列出会一直轮询到
+// generation_timeout_s 才 504。
 func genFailed(st string) bool {
-	u := strings.ToUpper(st)
-	// 实测（2026-12-22）：NB3 透明背景任务在约 5 分钟后被上游标为 TIMEOUT（积分照扣），
-	// 必须当终态处理，否则会一直轮询到服务端超时。
-	return u == "TIMEOUT" || strings.Contains(u, "FAIL") || strings.Contains(u, "ERROR") || strings.Contains(u, "CANCEL") || strings.Contains(u, "REJECT")
+	u := strings.ToUpper(strings.TrimSpace(st))
+	switch u {
+	case "TIMEOUT", "HUMAN_RISK", "INSUFFICIENT_POINTS", "RISK_DERIVATIVE":
+		return true
+	}
+	return strings.Contains(u, "FAIL") || strings.Contains(u, "ERROR") || strings.Contains(u, "CANCEL") || strings.Contains(u, "REJECT")
 }
 
 // ---- 视频生成（全能参考 / multi-ref-video） ----

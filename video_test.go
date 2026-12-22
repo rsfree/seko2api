@@ -65,14 +65,38 @@ func TestDetailTerminalMultiImage(t *testing.T) {
 }
 
 func TestGenFailedIncludesTimeout(t *testing.T) {
-	for _, st := range []string{"TIMEOUT", "timeout", "GENERATING_FAILED", "ERROR", "CANCELED", "REJECTED"} {
+	// 失败终态全集：上游前端枚举 fk 集合（GENERATING_CANCEL/FAILED/HUMAN_RISK/INSUFFICIENT_POINTS/
+	// LIP_SYNC_REJECTED/RISK_DERIVATIVE/RISK_REJECTED/TIMEOUT）+ 关键字兜底。
+	for _, st := range []string{
+		"TIMEOUT", "timeout", "GENERATING_FAILED", "ERROR", "CANCELED", "REJECTED",
+		"GENERATING_CANCEL", "HUMAN_RISK", "human_risk", "INSUFFICIENT_POINTS", "RISK_DERIVATIVE", "RISK_REJECTED", "LIP_SYNC_REJECTED",
+	} {
 		if !genFailed(st) {
 			t.Fatalf("genFailed(%q) = false", st)
 		}
 	}
-	for _, st := range []string{"GENERATING", "GENERATING_COMPLETED", "QUEUED", ""} {
+	// 瞬态与成功态不得判失败（否则会提前结束轮询）
+	for _, st := range []string{"GENERATING", "INITIALIZATION", "ALGO_GENERATION", "GENERATING_COMPLETED", "SUCCESS", "QUEUED", "", "  "} {
 		if genFailed(st) {
 			t.Fatalf("genFailed(%q) = true", st)
+		}
+	}
+}
+
+// HUMAN_RISK / INSUFFICIENT_POINTS / RISK_DERIVATIVE 这类上游失败终态必须让 detailTerminal 立刻收口，
+// 而不是拖到 generation_timeout_s 才 504。
+func TestDetailTerminalFailedStatuses(t *testing.T) {
+	for _, st := range []string{"HUMAN_RISK", "INSUFFICIENT_POINTS", "RISK_DERIVATIVE", "RISK_REJECTED", "TIMEOUT"} {
+		d := &NodeDetail{}
+		d.Node.GenStatus = st
+		if !detailTerminal(d, 1) {
+			t.Fatalf("node status %q must be terminal", st)
+		}
+		d2 := &NodeDetail{}
+		d2.Node.GenStatus = "GENERATING"
+		d2.Generations = []GenItem{{ID: "a", GenStatus: st}}
+		if !detailTerminal(d2, 1) {
+			t.Fatalf("generation status %q must be terminal", st)
 		}
 	}
 }

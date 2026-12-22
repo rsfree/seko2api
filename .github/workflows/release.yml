@@ -376,9 +376,12 @@ jobs:
           for t in $TAGS; do docker tag seko2api:smoke "${IMAGE}:${t}"; done
           first=""
           for t in $TAGS; do
-            out=$(docker push "${IMAGE}:${t}" 2>&1)
+            rc=0
+            out=$(docker push "${IMAGE}:${t}" 2>&1) || rc=$?
             echo "$out"
-            d=$(printf '%s\n' "$out" | grep -oE 'sha256:[0-9a-f]{64}' | tail -n1 || true)
+            if [ "$rc" != "0" ]; then echo "::error::docker push failed for ${IMAGE}:${t} (rc=${rc})"; exit 1; fi
+            d=$(printf '%s\n' "$out" | grep -oE 'digest: sha256:[0-9a-f]{64}' | tail -n1 | awk '{print $2}' || true)
+            if [ -z "$d" ]; then d=$(printf '%s\n' "$out" | grep -oE 'sha256:[0-9a-f]{64}' | tail -n1 || true); fi
             if [ -z "$d" ]; then echo "::error::no digest in push output for ${IMAGE}:${t}"; exit 1; fi
             if [ -z "$first" ]; then
               first="$d"

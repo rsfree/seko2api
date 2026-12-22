@@ -103,7 +103,7 @@ func (s *Seko) doRaw(ctx context.Context, acc *Account, method, path string, pay
 			return nil, fmt.Errorf("encrypt request: %w", err)
 		}
 		encKey = ek
-		body = bytes.NewReader([]byte(eb))
+		body = strings.NewReader(eb)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, s.Base+path, body)
 	if err != nil {
@@ -161,11 +161,17 @@ func (s *Seko) Points(ctx context.Context, acc *Account) (*PointsInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	var p PointsInfo
+	var p struct {
+		Total     *float64 `json:"total"`
+		UsedTotal float64  `json:"usedTotal"`
+	}
 	if err := json.Unmarshal(data, &p); err != nil {
 		return nil, err
 	}
-	return &p, nil
+	if p.Total == nil {
+		return nil, &UpstreamError{HTTPStatus: 200, Msg: "missing points balance"}
+	}
+	return &PointsInfo{Total: *p.Total, UsedTotal: p.UsedTotal}, nil
 }
 
 // CheckPoints 询问上游「积分是否够扣 amount」。不回显余额数字之外的任何信息。
@@ -405,7 +411,16 @@ func (s *Seko) NodeDetail(ctx context.Context, acc *Account, nodeID string) (*No
 	if err := json.Unmarshal(data, &d); err != nil {
 		return nil, err
 	}
-	return &d, nil
+	if strings.TrimSpace(d.Node.GenStatus) != "" || strings.TrimSpace(d.Node.GenFileURL) != "" {
+		return &d, nil
+	}
+	for _, g := range d.Generations {
+		if strings.TrimSpace(g.GenStatus) != "" || strings.TrimSpace(g.GenFileURL) != "" ||
+			strings.TrimSpace(g.GenType) != "" || strings.TrimSpace(g.GenModel) != "" {
+			return &d, nil
+		}
+	}
+	return nil, &UpstreamError{HTTPStatus: 200, Msg: "empty node detail"}
 }
 
 // GenStatus 判定辅助。

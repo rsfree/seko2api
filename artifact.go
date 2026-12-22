@@ -26,13 +26,16 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"syscall"
 	"time"
 )
 
 const (
 	arkArtifactMaxAttempts = 5
 	arkArtifactVideoName   = "video.mp4"
+	arkArtifactSlotWait    = time.Second
 )
 
 // artifactPath 是任务产物在本地磁盘的路径（id 来自任务库的 key，不含路径分隔符）。
@@ -70,12 +73,17 @@ func (svc *Service) publicBaseAtCreate(r *http.Request) string {
 	return strings.TrimRight(requestBaseURL(r), "/")
 }
 
-// artifactURLFor 给任务拼带签名的下载 URL；拿不到基址时返回空串（调用方应视为转存不可用）。
-func (svc *Service) artifactURLFor(t *ArkTask) string {
+func (svc *Service) artifactBaseFor(t *ArkTask) string {
 	base := strings.TrimRight(strings.TrimSpace(svc.cfg.ArtifactBaseURL), "/")
 	if base == "" {
 		base = strings.TrimRight(t.PublicBase, "/")
 	}
+	return base
+}
+
+// artifactURLFor 给任务拼带签名的下载 URL；拿不到基址时返回空串（调用方应视为转存不可用）。
+func (svc *Service) artifactURLFor(t *ArkTask) string {
+	base := svc.artifactBaseFor(t)
 	if base == "" {
 		return ""
 	}
@@ -83,60 +91,80 @@ func (svc *Service) artifactURLFor(t *ArkTask) string {
 }
 
 // tryStoreArkArtifact 尝试把任务的上游 mp4 转存到本地。返回最新记录（任何失败都不改任务状态）。
-// 并发安全：同一任务同一时刻只有一个下载在跑（其余调用直接读当前记录返回）。
 func (svc *Service) tryStoreArkArtifact(id string) *ArkTask {
-	t0, ok := svc.ark.Get(id)
-	if !ok {
-		return nil
-	}
-	if !svc.cfg.ArtifactEnabled() || t0.Status != arkStatusSucceeded || t0.ArchivedURL != "" ||
-		t0.VideoURL == "" || t0.ArtifactAttempts >= arkArtifactMaxAttempts {
-		return t0
-	}
-	archiveURL := svc.artifactURLFor(t0)
-	if archiveURL == "" {
-		return t0 // 没有对外基址：不做无意义的下载（下次带基址的请求再试）
-	}
+	return svc.archiveArkTask(context.Background(), id)
+}
 
+func (svc *Service) canArchive(t *ArkTask) bool {
+	return svc.cfg.ArtifactEnabled() && t.Status == arkStatusSucceeded && t.ArchivedURL == "" &&
+		t.VideoURL != "" && t.ArtifactAttempts < arkArtifactMaxAttempts && svc.artifactBaseFor(t) != ""
+}
+
+// 同一任务共享下载结果。先占位再读任务，避免迟到的读者重复下载或突破重试上限。
+func (svc *Service) archiveArkTask(parent context.Context, id string) *ArkTask {
 	svc.artifactMu.Lock()
-	if svc.artifactBusy == nil {
-		svc.artifactBusy = map[string]bool{}
-	}
-	if svc.artifactBusy[id] {
+	if done := svc.artifactBusy[id]; done != nil {
 		svc.artifactMu.Unlock()
-		return t0
+		select {
+		case <-done:
+		case <-parent.Done():
+		}
+		if parent.Err() != nil {
+			return nil // 等待者没有观察到转存结果，由下载方负责通知。
+		}
+		cur, _ := svc.ark.Get(id)
+		return cur
 	}
-	svc.artifactBusy[id] = true
+	done := make(chan struct{})
+	svc.artifactBusy[id] = done
 	svc.artifactMu.Unlock()
 	defer func() {
 		svc.artifactMu.Lock()
 		delete(svc.artifactBusy, id)
+		close(done)
 		svc.artifactMu.Unlock()
 	}()
 
-	meta, err := svc.storeArkArtifact(id, t0.VideoURL)
+	t0, ok := svc.ark.Get(id)
+	if !ok || !svc.canArchive(t0) {
+		return t0
+	}
+	waitCtx, stopWaiting := context.WithTimeout(parent, arkArtifactSlotWait)
+	acquired := acquireSlot(waitCtx, svc.artifactSlots)
+	stopWaiting()
+	if !acquired {
+		cur, _ := svc.ark.Get(id)
+		return cur
+	}
+	defer func() { <-svc.artifactSlots }()
+	// 排队中任务可能已删除或更换产物，抓取期限只覆盖实际下载。
+	current, ok := svc.ark.Get(id)
+	if !ok || !svc.canArchive(current) || current.VideoURL != t0.VideoURL {
+		return current
+	}
+	archiveURL := svc.artifactURLFor(current)
+	if archiveURL == "" {
+		return current
+	}
+	ctx, cancel := context.WithTimeout(parent, svc.cfg.ArtifactFetchTimeout())
+	meta, err := svc.storeArkArtifact(ctx, id, current.VideoURL)
+	cancel()
 	now := time.Now().Unix()
 	if err != nil {
-		log.Printf("ark artifact: store failed id=%s err=%v", id, err)
-		updated, _, _ := svc.ark.Update(id, func(cur *ArkTask) bool {
-			if cur.Status != arkStatusSucceeded || cur.ArchivedURL != "" {
-				return false
-			}
-			cur.ArtifactAttempts++
-			cur.ArtifactLastError = truncateRunes(err.Error(), 200)
-			return true
-		})
-		if updated == nil {
-			return t0
+		if parent.Err() != nil {
+			return current
 		}
-		return updated
+		log.Printf("ark artifact: store failed id=%s err=%v", id, err)
 	}
-
-	updated, _, uerr := svc.ark.Update(id, func(cur *ArkTask) bool {
-		if cur.Status != arkStatusSucceeded || cur.ArchivedURL != "" {
+	updated, changed, uerr := svc.ark.Update(id, func(cur *ArkTask) bool {
+		if !svc.canArchive(cur) || cur.VideoURL != t0.VideoURL {
 			return false
 		}
 		cur.ArtifactAttempts++
+		if err != nil {
+			cur.ArtifactLastError = artifactErrorText(err.Error())
+			return true
+		}
 		cur.ArchivedURL = archiveURL
 		cur.ArtifactBytes = meta.Size
 		cur.ArtifactSHA256 = meta.SHA256
@@ -146,13 +174,17 @@ func (svc *Service) tryStoreArkArtifact(id string) *ArkTask {
 		cur.ArtifactLastError = ""
 		return true
 	})
-	if uerr != nil || updated == nil {
-		log.Printf("ark artifact: record update failed id=%s err=%v", id, uerr)
-		if updated == nil {
-			return t0
-		}
+	if meta != nil && !changed && (updated == nil || updated.ArchivedURL == "") {
+		// DELETE 可能在下载期间已清理过路径，此时才 rename 的文件没有所属记录。
+		svc.removeArkArtifact(id)
 	}
-	log.Printf("ark artifact: stored id=%s bytes=%d sha256=%s url=%s", id, meta.Size, meta.SHA256[:12], archiveURL)
+	if uerr != nil {
+		log.Printf("ark artifact: record update failed id=%s err=%T", id, uerr)
+		return current
+	}
+	if changed && meta != nil {
+		log.Printf("ark artifact: stored id=%s bytes=%d sha256=%s", id, meta.Size, meta.SHA256[:12])
+	}
 	return updated
 }
 
@@ -163,13 +195,42 @@ type arkArtifactMeta struct {
 	Height int
 }
 
+var errArtifactStorage = errors.New("artifact storage failed")
+var artifactNumericError = regexp.MustCompile(`^(fetch artifact: upstream http [0-9]{3}|artifact exceeds size limit \([0-9]{1,19} MB\))$`)
+
+// 历史错误可能含完整 URL、网络端点或绝对路径，只展示已知的安全文本。
+func artifactErrorText(s string) string {
+	switch s {
+	case "", "bad artifact url", "fetch artifact: timeout", "fetch artifact: connection reset",
+		"fetch artifact: request failed", "empty artifact body", "artifact is not an mp4 (unexpected file header)",
+		errArtifactStorage.Error():
+		return s
+	}
+	if artifactNumericError.MatchString(s) {
+		return s
+	}
+	return "artifact transfer failed"
+}
+
+func artifactFetchError(err error) error {
+	var pathErr *os.PathError
+	switch {
+	case errors.As(err, &pathErr), errors.Is(err, io.ErrShortWrite):
+		return errArtifactStorage
+	case errors.Is(err, context.DeadlineExceeded), os.IsTimeout(err):
+		return errors.New("fetch artifact: timeout")
+	case errors.Is(err, syscall.ECONNRESET):
+		return errors.New("fetch artifact: connection reset")
+	default:
+		return errors.New("fetch artifact: request failed")
+	}
+}
+
 // storeArkArtifact 下载 + 校验 + 原子落盘到 artifactPath(id)。
-func (svc *Service) storeArkArtifact(id, rawURL string) (*arkArtifactMeta, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), svc.cfg.ArtifactFetchTimeout())
-	defer cancel()
+func (svc *Service) storeArkArtifact(ctx context.Context, id, rawURL string) (*arkArtifactMeta, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return nil, fmt.Errorf("bad artifact url: %w", err)
+		return nil, errors.New("bad artifact url")
 	}
 	req.Header.Set("User-Agent", "seko2api/"+serviceVersion)
 	client := svc.artifactHTTP
@@ -178,18 +239,18 @@ func (svc *Service) storeArkArtifact(id, rawURL string) (*arkArtifactMeta, error
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("fetch artifact: %w", err)
+		return nil, artifactFetchError(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("fetch artifact: upstream http %d", resp.StatusCode)
 	}
 	if err := os.MkdirAll(svc.cfg.ArtifactDir, 0o700); err != nil {
-		return nil, fmt.Errorf("create artifact dir: %w", err)
+		return nil, errArtifactStorage
 	}
 	tmp, err := os.CreateTemp(svc.cfg.ArtifactDir, ".ark-artifact-*.tmp")
 	if err != nil {
-		return nil, fmt.Errorf("create temp artifact: %w", err)
+		return nil, errArtifactStorage
 	}
 	tmpName := tmp.Name()
 	cleanup := true
@@ -207,7 +268,7 @@ func (svc *Service) storeArkArtifact(id, rawURL string) (*arkArtifactMeta, error
 	n, copyErr := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(resp.Body, max+1))
 	if copyErr != nil {
 		_ = tmp.Close()
-		return nil, fmt.Errorf("copy artifact: %w", copyErr)
+		return nil, artifactFetchError(copyErr)
 	}
 	if n == 0 {
 		_ = tmp.Close()
@@ -217,35 +278,28 @@ func (svc *Service) storeArkArtifact(id, rawURL string) (*arkArtifactMeta, error
 		_ = tmp.Close()
 		return nil, fmt.Errorf("artifact exceeds size limit (%d MB)", svc.cfg.ArtifactMaxMB)
 	}
-	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
-		_ = tmp.Close()
-		return nil, fmt.Errorf("rewind artifact: %w", err)
-	}
 	var head [12]byte
-	hn, _ := io.ReadFull(tmp, head[:])
+	hn, _ := tmp.ReadAt(head[:], 0)
 	if hn < len(head) || !isISOBaseMediaHead(head[:]) {
 		_ = tmp.Close()
 		return nil, errors.New("artifact is not an mp4 (unexpected file header)")
 	}
+	meta := &arkArtifactMeta{Size: n, SHA256: hex.EncodeToString(h.Sum(nil))}
+	meta.Width, meta.Height = probeMP4Dims(tmp, n)
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		return nil, fmt.Errorf("sync artifact: %w", err)
+		return nil, errArtifactStorage
 	}
 	if err := tmp.Close(); err != nil {
-		return nil, fmt.Errorf("close artifact: %w", err)
+		return nil, errArtifactStorage
 	}
 	if err := os.Chmod(tmpName, 0o600); err != nil {
-		return nil, fmt.Errorf("chmod artifact: %w", err)
+		return nil, errArtifactStorage
 	}
 	if err := os.Rename(tmpName, svc.artifactPath(id)); err != nil {
-		return nil, fmt.Errorf("rename artifact: %w", err)
+		return nil, errArtifactStorage
 	}
 	cleanup = false
-	meta := &arkArtifactMeta{Size: n, SHA256: hex.EncodeToString(h.Sum(nil))}
-	if f, ferr := os.Open(svc.artifactPath(id)); ferr == nil {
-		meta.Width, meta.Height = probeMP4Dims(f, n)
-		_ = f.Close()
-	}
 	return meta, nil
 }
 
@@ -265,7 +319,7 @@ func findMP4TkhdDims(r io.ReaderAt, start, end int64, depth int) (int, int) {
 	if depth > 4 {
 		return 0, 0
 	}
-	for off := start; off+8 <= end; {
+	for off := start; end-off >= 8; {
 		b, ok := readMP4Box(r, off, end)
 		if !ok {
 			return 0, 0
@@ -294,7 +348,7 @@ type mp4Box struct {
 }
 
 func readMP4Box(r io.ReaderAt, off, end int64) (mp4Box, bool) {
-	if off+8 > end {
+	if off < 0 || end < off || end-off < 8 {
 		return mp4Box{}, false
 	}
 	var h [16]byte
@@ -308,7 +362,7 @@ func readMP4Box(r io.ReaderAt, off, end int64) (mp4Box, bool) {
 	case 0: // 延伸到文件尾
 		sz = end - off
 	case 1: // 64 位 largesize
-		if off+16 > end {
+		if end-off < 16 {
 			return mp4Box{}, false
 		}
 		if _, err := r.ReadAt(h[8:16], off+8); err != nil {
@@ -321,7 +375,7 @@ func readMP4Box(r io.ReaderAt, off, end int64) (mp4Box, bool) {
 		sz = int64(ls)
 		hdr = 16
 	}
-	if sz < hdr || off+sz > end {
+	if sz < hdr || sz > end-off {
 		return mp4Box{}, false
 	}
 	return mp4Box{typ: typ, off: off, size: sz, hdr: hdr}, true
@@ -334,7 +388,7 @@ func parseMP4Tkhd(r io.ReaderAt, b mp4Box) (int, int) {
 		return 0, 0
 	}
 	var buf [96]byte
-	n, _ := r.ReadAt(buf[:], b.off+b.hdr)
+	n, _ := r.ReadAt(buf[:min(payload, 96)], b.off+b.hdr)
 	wOff := 76
 	if buf[0] == 1 {
 		wOff = 88
@@ -366,7 +420,7 @@ func (svc *Service) removeArkArtifact(id string) {
 		return
 	}
 	if err := os.Remove(svc.artifactPath(id)); err != nil && !os.IsNotExist(err) {
-		log.Printf("ark artifact: remove failed id=%s err=%v", id, err)
+		log.Printf("ark artifact: remove failed id=%s err=%T", id, err)
 	}
 }
 
@@ -411,9 +465,14 @@ func truncateRunes(s string, n int) string {
 	if n <= 0 {
 		return ""
 	}
-	r := []rune(s)
-	if len(r) <= n {
+	if len(s) <= n {
 		return s
 	}
-	return string(r[:n])
+	for i := range s {
+		if n == 0 {
+			return strings.Clone(s[:i])
+		}
+		n--
+	}
+	return s
 }

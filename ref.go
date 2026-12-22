@@ -20,6 +20,7 @@ package main
 // 参考图与文生图同价（实测单图/双图 1K 均扣 1 分，deductPoints=1）。
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -67,15 +68,17 @@ func sniffRefImage(b []byte) (ext, mime string, ok bool) {
 
 // decodeRefBase64 解标准 base64（容忍换行/空白）；也接受去填充写法。
 func decodeRefBase64(s string) ([]byte, error) {
-	s = strings.Map(func(r rune) rune {
-		switch r {
-		case ' ', '\t', '\n', '\r':
-			return -1
-		}
-		return r
-	}, s)
-	if b, err := base64.StdEncoding.DecodeString(s); err == nil {
-		return b, nil
+	if strings.ContainsAny(s, " \t\n\r") {
+		s = strings.Map(func(r rune) rune {
+			switch r {
+			case ' ', '\t', '\n', '\r':
+				return -1
+			}
+			return r
+		}, s)
+	}
+	if len(s)%4 == 0 {
+		return base64.StdEncoding.DecodeString(s)
 	}
 	return base64.RawStdEncoding.DecodeString(s)
 }
@@ -101,9 +104,9 @@ func parseRefImages(raw json.RawMessage, m *ModelDef) ([]refImageInput, error) {
 	if rawEmpty(raw) {
 		return nil, nil
 	}
-	s := strings.TrimSpace(string(raw))
+	raw = bytes.TrimSpace(raw)
 	var items []json.RawMessage
-	if strings.HasPrefix(s, "[") {
+	if raw[0] == '[' {
 		if err := json.Unmarshal(raw, &items); err != nil {
 			return nil, refErr("image must be a string or an array of strings")
 		}
@@ -135,7 +138,8 @@ func parseOneRefImage(i int, v string) (refImageInput, error) {
 	if v == "" {
 		return refImageInput{}, refErr("image[%d] is empty", i)
 	}
-	lower := strings.ToLower(v)
+	// 只折叠协议前缀，避免为整张 base64 图片分配小写副本。
+	lower := strings.ToLower(v[:min(len(v), len("https://"))])
 	if strings.HasPrefix(lower, "data:") {
 		comma := strings.IndexByte(v, ',')
 		if comma < 0 {

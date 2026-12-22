@@ -143,6 +143,7 @@ func videoModelNames() []string {
 type videoTask struct {
 	ID             string
 	Account        string
+	AccountUserID  string
 	RequestedModel string
 	UpstreamModel  string
 	Prompt         string
@@ -211,7 +212,7 @@ func (svc *Service) handleVideoCreate(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var req videoCreateRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeRequestBody(r.Body, &req); err != nil {
 		writeAPIError(w, errInvalid("request body must be a JSON object"))
 		return
 	}
@@ -301,9 +302,7 @@ func (svc *Service) handleVideoCreate(w http.ResponseWriter, r *http.Request) {
 	acc, sem := svc.pickAccount()
 	setReqAccount(r, acc.Name)
 	ctx := r.Context()
-	select {
-	case sem <- struct{}{}:
-	case <-ctx.Done():
+	if !acquireSlot(ctx, sem) {
 		writeAPIError(w, &apiError{Status: http.StatusRequestTimeout, Code: codeTimeout, Message: "request canceled while waiting for a free account slot"})
 		return
 	}
@@ -348,6 +347,7 @@ func (svc *Service) handleVideoCreate(w http.ResponseWriter, r *http.Request) {
 	task := &videoTask{
 		ID:             sub.NodeID,
 		Account:        acc.Name,
+		AccountUserID:  acc.UserID,
 		RequestedModel: modelName,
 		UpstreamModel:  model.Upstream,
 		Prompt:         prompt,
@@ -390,13 +390,15 @@ func (svc *Service) videoTaskByID(id string) *videoTask {
 	return svc.videos[id]
 }
 
-func (svc *Service) accountByName(name string) *Account {
+func (svc *Service) taskAccount(name, userID string) *Account {
 	for i := range svc.cfg.Accounts {
-		if svc.cfg.Accounts[i].Name == name {
-			return &svc.cfg.Accounts[i]
+		acc := &svc.cfg.Accounts[i]
+		if acc.Name == name && (userID == "" || acc.UserID == userID) {
+			return acc
 		}
 	}
-	if len(svc.cfg.Accounts) > 0 {
+	// 仅未记录任何账号信息的历史任务保留默认账号回退。
+	if name == "" && userID == "" && len(svc.cfg.Accounts) > 0 {
 		return &svc.cfg.Accounts[0]
 	}
 	return nil
@@ -404,7 +406,7 @@ func (svc *Service) accountByName(name string) *Account {
 
 // videoStatus 把上游节点状态翻译成 OpenAI 风格状态对象。
 func (svc *Service) videoStatus(ctx context.Context, task *videoTask) (*videoObject, error) {
-	acc := svc.accountByName(task.Account)
+	acc := svc.taskAccount(task.Account, task.AccountUserID)
 	if acc == nil {
 		return nil, errors.New("no account configured")
 	}
@@ -412,11 +414,14 @@ func (svc *Service) videoStatus(ctx context.Context, task *videoTask) (*videoObj
 	if err != nil {
 		return nil, err
 	}
+	svc.videoMu.Lock()
+	completedAt := task.CompletedAt
+	svc.videoMu.Unlock()
 	obj := &videoObject{
 		ID:          task.ID,
 		Object:      "video",
 		CreatedAt:   task.CreatedAt,
-		CompletedAt: task.CompletedAt,
+		CompletedAt: completedAt,
 		Model:       task.RequestedModel,
 		Prompt:      task.Prompt,
 		Seconds:     task.Seconds,
@@ -507,7 +512,7 @@ func (svc *Service) handleVideoContent(w http.ResponseWriter, r *http.Request) {
 	}
 	b, err := svc.downloadLimit(r.Context(), obj.VideoURL, 256<<20)
 	if err != nil {
-		log.Printf("video content fetch failed id=%s err=%v", id, err)
+		log.Printf("video content fetch failed id=%s err=%T", id, err)
 		writeAPIError(w, &apiError{Status: http.StatusBadGateway, Code: codeInternal, Message: "failed to fetch generated video bytes"})
 		return
 	}
@@ -532,9 +537,15 @@ func (svc *Service) downloadLimit(ctx context.Context, u string, limit int64) ([
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("status %d", resp.StatusCode)
 	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, limit))
+	if resp.ContentLength > limit {
+		return nil, errors.New("download exceeds size limit")
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		return nil, err
+	}
+	if int64(len(b)) > limit {
+		return nil, errors.New("download exceeds size limit")
 	}
 	return b, nil
 }

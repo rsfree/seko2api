@@ -141,6 +141,7 @@ type ArkTask struct {
 	ID                    string        `json:"id"`
 	UpstreamNodeID        string        `json:"upstream_node_id"`
 	Account               string        `json:"account"`
+	AccountUserID         string        `json:"account_user_id,omitempty"`
 	KeyFingerprint        string        `json:"key_fingerprint"` // 创建时那把 API Key 的 HMAC 指纹（异步任务与凭证绑定）
 	Model                 string        `json:"model"`           // 客户端请求名（原样回显）
 	UpstreamModel         string        `json:"upstream_model"`

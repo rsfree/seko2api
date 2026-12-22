@@ -14,6 +14,7 @@ package main
 // 错误一律 {"error":{"code":"<方舟码>","message":"..."}}；不回显上游地址/上游原始报文。
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/base64"
@@ -23,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -34,24 +36,31 @@ import (
 const serviceVersion = "v0.5.5"
 
 type Service struct {
-	cfg      *Config
-	sk       *Seko
-	dl       *http.Client
-	rr       atomic.Uint64
-	acctSem  []chan struct{}
-	canvasMu sync.Mutex
-	canvasID map[string]string
+	cfg           *Config
+	sk            *Seko
+	dl            *http.Client
+	rr            atomic.Uint64
+	acctSem       []chan struct{}
+	canvasMu      sync.Mutex
+	canvasID      map[string]string
+	canvasPending map[string]chan struct{}
 	// 视频任务（/v1/videos 自定义面的内存态任务表）：id → task；重启后丢失。
 	videoMu sync.Mutex
 	videos  map[string]*videoTask
 	// 方舟协议面（/api/v3/contents/generations/tasks）：任务持久化在文件存储里（重启不丢）。
-	ark     *arkStore
-	arkHTTP *http.Client // 回调出站客户端（SSRF 守卫）
+	ark              *arkStore
+	arkHTTP          *http.Client // 回调出站客户端（SSRF 守卫）
+	callbackSlots    chan struct{}
+	callbackOverflow atomic.Bool
+	callbackCtx      context.Context
+	background       context.Context
+	jobs             sync.WaitGroup
 
 	// 产物转存（v0.4）：同一任务单飞下载 + 抓上游 mp4 的客户端。
-	artifactHTTP *http.Client
-	artifactMu   sync.Mutex
-	artifactBusy map[string]bool
+	artifactHTTP  *http.Client
+	artifactMu    sync.Mutex
+	artifactBusy  map[string]chan struct{}
+	artifactSlots chan struct{}
 
 	// 管理面板（v0.5.3）：请求日志环 / 生图记录 / 积分缓存（见 panel.go）。
 	panel *panelState
@@ -66,17 +75,22 @@ func NewService(cfg *Config, sk *Seko) (*Service, error) {
 		return nil, fmt.Errorf("open ark task store: %w", err)
 	}
 	svc := &Service{
-		cfg:      cfg,
-		sk:       sk,
-		dl:       &http.Client{Timeout: 60 * time.Second},
-		acctSem:  make([]chan struct{}, len(cfg.Accounts)),
-		canvasID: map[string]string{},
-		videos:   map[string]*videoTask{},
-		ark:      store,
-		arkHTTP:  newArkCallbackClient(),
+		cfg:           cfg,
+		sk:            sk,
+		dl:            &http.Client{Timeout: 60 * time.Second},
+		acctSem:       make([]chan struct{}, len(cfg.Accounts)),
+		canvasID:      map[string]string{},
+		canvasPending: make(map[string]chan struct{}),
+		videos:        map[string]*videoTask{},
+		ark:           store,
+		arkHTTP:       newArkCallbackClient(),
+		callbackSlots: make(chan struct{}, 4),
+		callbackCtx:   context.Background(),
+		background:    context.Background(),
 
-		artifactBusy: map[string]bool{},
-		panel:        newPanelState(),
+		artifactBusy:  make(map[string]chan struct{}),
+		artifactSlots: make(chan struct{}, 4),
+		panel:         newPanelState(),
 		refHTTP: &http.Client{
 			Timeout: 45 * time.Second,
 			Transport: &http.Transport{
@@ -84,12 +98,15 @@ func NewService(cfg *Config, sk *Seko) (*Service, error) {
 				DialContext:           arkGuardedDialContext,
 				TLSHandshakeTimeout:   10 * time.Second,
 				ResponseHeaderTimeout: 15 * time.Second,
+				IdleConnTimeout:       90 * time.Second,
 			},
 		},
 		artifactHTTP: &http.Client{Transport: &http.Transport{
 			Proxy:                 http.ProxyFromEnvironment,
+			DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 			TLSHandshakeTimeout:   10 * time.Second,
 			ResponseHeaderTimeout: 30 * time.Second,
+			IdleConnTimeout:       90 * time.Second,
 		}},
 	}
 	for i := range svc.acctSem {
@@ -244,8 +261,38 @@ type imageGenResponse struct {
 }
 
 func rawEmpty(raw json.RawMessage) bool {
-	s := strings.TrimSpace(string(raw))
-	return s == "" || s == "null" || s == "[]" || s == `""`
+	switch string(bytes.TrimSpace(raw)) {
+	case "", "null", "[]", `""`:
+		return true
+	}
+	return false
+}
+
+// 读完尾部，防止有效对象之后追加第二个 JSON 值或超限空白。
+func decodeRequestBody(body io.Reader, dst any) error {
+	dec := json.NewDecoder(body)
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	// Token 在尾部全是空白时会反复扫描旧缓冲，改为逐块消费。
+	tail := io.MultiReader(dec.Buffered(), body)
+	var buf [4096]byte
+	for {
+		n, err := tail.Read(buf[:])
+		if err != nil && err != io.EOF {
+			return err
+		}
+		for _, b := range buf[:n] {
+			switch b {
+			case ' ', '\t', '\n', '\r':
+			default:
+				return errors.New("unexpected trailing JSON")
+			}
+		}
+		if err == io.EOF {
+			return nil
+		}
+	}
 }
 
 // maxImageGenBodyBytes 生图请求体上限（参考图以 data URL 内联时最大 14 × 7 MiB base64；nginx 侧 client_max_body_size 32m 兜底）。
@@ -255,7 +302,7 @@ func (svc *Service) handleImagesGenerations(w http.ResponseWriter, r *http.Reque
 	start := time.Now()
 	r.Body = http.MaxBytesReader(w, r.Body, maxImageGenBodyBytes)
 	var req imageGenRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeRequestBody(r.Body, &req); err != nil {
 		var mbe *http.MaxBytesError
 		if errors.As(err, &mbe) {
 			writeAPIError(w, &apiError{Status: http.StatusRequestEntityTooLarge, Code: codeInvalidParameter,
@@ -347,13 +394,11 @@ func (svc *Service) handleImagesGenerations(w http.ResponseWriter, r *http.Reque
 	acc, sem := svc.pickAccount()
 	setReqAccount(r, acc.Name)
 	ctx := r.Context()
-	select {
-	case sem <- struct{}{}:
-		defer func() { <-sem }()
-	case <-ctx.Done():
+	if !acquireSlot(ctx, sem) {
 		writeAPIError(w, &apiError{Status: http.StatusRequestTimeout, Code: codeTimeout, Message: "request canceled while waiting for a free account slot"})
 		return
 	}
+	defer func() { <-sem }()
 
 	canvasID, err := svc.canvasFor(ctx, acc)
 	if err != nil {
@@ -441,17 +486,19 @@ func (svc *Service) handleImagesGenerations(w http.ResponseWriter, r *http.Reque
 
 	// 组装产物
 	data := make([]imageDatum, 0, len(gens))
-	var firstBytes []byte
+	var dimsW, dimsH int
+	var points float64
 	for i, g := range gens {
+		points += g.DeductPoints
 		if respFormat == "b64_json" {
 			b, err := svc.download(ctx, g.GenFileURL)
 			if err != nil {
-				log.Printf("download failed node=%s idx=%d err=%v", nodeID, i, err)
+				log.Printf("download failed node=%s idx=%d err=%T", nodeID, i, err)
 				writeAPIError(w, &apiError{Status: http.StatusBadGateway, Code: codeInternal, Message: "failed to fetch generated image bytes"})
 				return
 			}
 			if i == 0 {
-				firstBytes = b
+				dimsW, dimsH, _ = imageDims(b)
 			}
 			data = append(data, imageDatum{B64JSON: base64.StdEncoding.EncodeToString(b)})
 		} else {
@@ -460,10 +507,6 @@ func (svc *Service) handleImagesGenerations(w http.ResponseWriter, r *http.Reque
 	}
 
 	// 产物事实：实际像素（决定 size / size_applied）
-	var points float64
-	for _, g := range gens {
-		points += g.DeductPoints
-	}
 	if points == 0 {
 		points = float64(cost)
 	}
@@ -473,10 +516,7 @@ func (svc *Service) handleImagesGenerations(w http.ResponseWriter, r *http.Reque
 		Model:   modelName, // 回显客户端原名（含别名）
 		Usage:   imageUsage{GeneratedImages: len(data), Points: points},
 	}
-	var dimsW, dimsH int
-	if firstBytes != nil {
-		dimsW, dimsH, _ = imageDims(firstBytes)
-	} else {
+	if respFormat != "b64_json" {
 		if w, h, ok := svc.probeDims(ctx, gens[0].GenFileURL); ok {
 			dimsW, dimsH = w, h
 		}
@@ -534,25 +574,62 @@ func (svc *Service) pickAccount() (*Account, chan struct{}) {
 	return &svc.cfg.Accounts[idx], svc.acctSem[idx]
 }
 
+func acquireSlot(ctx context.Context, sem chan struct{}) bool {
+	select {
+	case sem <- struct{}{}:
+		// 槽位与取消同时就绪时，select 可能选中发送。
+		if ctx.Err() != nil {
+			<-sem
+			return false
+		}
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
 // canvasFor 取账号的画布 id：优先配置；否则拉一次画布列表取第一条并缓存。
 func (svc *Service) canvasFor(ctx context.Context, acc *Account) (string, error) {
 	if acc.CanvasID != "" {
 		return acc.CanvasID, nil
 	}
-	svc.canvasMu.Lock()
-	defer svc.canvasMu.Unlock()
-	if id, ok := svc.canvasID[acc.Name]; ok {
-		return id, nil
+	for {
+		svc.canvasMu.Lock()
+		if id, ok := svc.canvasID[acc.Name]; ok {
+			svc.canvasMu.Unlock()
+			return id, nil
+		}
+		if done := svc.canvasPending[acc.Name]; done != nil {
+			svc.canvasMu.Unlock()
+			select {
+			case <-done:
+				continue
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		}
+		done := make(chan struct{})
+		svc.canvasPending[acc.Name] = done
+		svc.canvasMu.Unlock()
+
+		ids, err := svc.sk.ListCanvases(ctx, acc)
+		var id string
+		if err == nil {
+			if len(ids) == 0 {
+				err = errors.New("no canvas found")
+			} else {
+				id = ids[0]
+			}
+		}
+		svc.canvasMu.Lock()
+		if err == nil {
+			svc.canvasID[acc.Name] = id
+		}
+		delete(svc.canvasPending, acc.Name)
+		close(done)
+		svc.canvasMu.Unlock()
+		return id, err
 	}
-	ids, err := svc.sk.ListCanvases(ctx, acc)
-	if err != nil {
-		return "", err
-	}
-	if len(ids) == 0 {
-		return "", fmt.Errorf("no canvas found")
-	}
-	svc.canvasID[acc.Name] = ids[0]
-	return ids[0], nil
 }
 
 // detailTerminal 判定一次生成是否到达终态。
@@ -588,49 +665,38 @@ func detailTerminal(d *NodeDetail, want int) bool {
 	return genCompleted(d.Node.GenStatus)
 }
 
-// pollNode 轮询节点 detail 直到终态（全部子生成完成/失败）；超时返回 context.DeadlineExceeded 包装错误。
-func (svc *Service) pollNode(ctx context.Context, acc *Account, nodeID string, want int) (*NodeDetail, error) {
-	deadline := time.Now().Add(svc.cfg.GenerationTimeout())
+// pollNode 让在途请求也受生成期限约束，保留持续上游错误与等待超时的区别。
+func (svc *Service) pollNode(parent context.Context, acc *Account, nodeID string, want int) (*NodeDetail, error) {
+	ctx, cancel := context.WithTimeout(parent, svc.cfg.GenerationTimeout())
+	defer cancel()
 	var lastErr error
-	for {
+	for ctx.Err() == nil {
 		d, err := svc.sk.NodeDetail(ctx, acc, nodeID)
-		if err == nil {
-			lastErr = nil
-			if detailTerminal(d, want) {
-				return d, nil
-			}
-		} else {
-			lastErr = err
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
+		if err != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
-		remain := time.Until(deadline)
-		if remain <= 0 {
-			if lastErr != nil {
-				return nil, fmt.Errorf("poll timeout (last error: %v)", lastErr)
-			}
-			return nil, context.DeadlineExceeded
+		if err == nil && detailTerminal(d, want) {
+			return d, nil
 		}
-		wait := svc.cfg.PollInterval()
-		if wait > remain {
-			wait = remain
-		}
-		t := time.NewTimer(wait)
+		lastErr = err
+		t := time.NewTimer(svc.cfg.PollInterval())
 		select {
 		case <-ctx.Done():
 			t.Stop()
-			return nil, ctx.Err()
 		case <-t.C:
 		}
 	}
+	if parent.Err() == nil && lastErr != nil {
+		return nil, errors.New("poll timeout after upstream error")
+	}
+	return nil, ctx.Err()
 }
 
 // mapUpstreamErr 按「谁的错」翻译上游错误；message 不回显上游原文。
 func (svc *Service) mapUpstreamErr(err error, stage string) *apiError {
 	var ue *UpstreamError
 	if errors.As(err, &ue) {
-		log.Printf("upstream error stage=%s http=%d biz=%d msg=%q", stage, ue.HTTPStatus, ue.BizCode, ue.Msg)
+		log.Printf("upstream error stage=%s http=%d biz=%d", stage, ue.HTTPStatus, ue.BizCode)
 		switch {
 		case ue.BizCode == 401 || ue.HTTPStatus == 401:
 			return &apiError{Status: http.StatusBadGateway, Code: codeInternal, Message: "upstream account credentials are no longer valid"}
@@ -660,24 +726,7 @@ func (svc *Service) mapUpstreamErr(err error, stage string) *apiError {
 
 // download 拉取上游成片（直链，不带鉴权），上限 32MB。
 func (svc *Service) download(ctx context.Context, u string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("user-agent", browserUA)
-	resp, err := svc.dl.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("status %d", resp.StatusCode)
-	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
-	if err != nil {
-		return nil, err
-	}
-	return b, nil
+	return svc.downloadLimit(ctx, u, 32<<20)
 }
 
 // dimsProbeBytes 是 probeDims 读取的文件头窗口。

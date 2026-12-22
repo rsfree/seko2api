@@ -52,11 +52,18 @@ func main() {
 	if err != nil {
 		log.Fatalf("init service: %v", err)
 	}
-	svc.startArkWorker(ctx)
+	cancelCallbacks := svc.startBackground(ctx)
+	defer cancelCallbacks()
 
+	routes := svc.Routes()
 	srv := &http.Server{
-		Addr:              cfg.Listen,
-		Handler:           svc.Routes(),
+		Addr: cfg.Listen,
+		// HTTP 排空超时时，在途请求仍可能启动回调，等待期间不能让 jobs 提前归零。
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			svc.jobs.Add(1)
+			defer svc.jobs.Done()
+			routes.ServeHTTP(w, r)
+		}),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() {
@@ -67,9 +74,37 @@ func main() {
 	}()
 	<-ctx.Done()
 	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = srv.Shutdown(shutCtx)
+	if err := srv.Shutdown(shutCtx); err != nil {
+		log.Printf("http shutdown: %v", err)
+		_ = srv.Close()
+	}
+	cancel()
+	// 三次 5 秒投递加两次 200ms 退避，独立于 HTTP 排空期限。
+	drainCtx, stopDrain := context.WithTimeout(context.Background(), 16*time.Second)
+	defer stopDrain()
+	done := make(chan struct{})
+	go func() {
+		svc.jobs.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-drainCtx.Done():
+		log.Printf("background shutdown: %v", drainCtx.Err())
+	}
 	log.Printf("bye")
+}
+
+// 停止轮询和刷新时，在途 HTTP 请求仍可能产生终态回调，留到排空结束再取消。
+func (svc *Service) startBackground(ctx context.Context) context.CancelFunc {
+	if err := svc.ark.recoverCallbackClaims(); err != nil {
+		log.Printf("ark callback recovery failed: %v", err)
+	}
+	svc.background = ctx
+	callbackCtx, cancel := context.WithCancel(context.Background())
+	svc.callbackCtx = callbackCtx
+	svc.startArkWorker(ctx)
+	return cancel
 }
 
 func envOr(k, def string) string {

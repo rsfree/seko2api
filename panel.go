@@ -113,9 +113,10 @@ func (p *panelState) recordRequest(e reqLogEntry) {
 	if e.TS == 0 {
 		e.TS = time.Now().Unix()
 	}
-	p.logs = append(p.logs, e)
-	if len(p.logs) > panelLogCap {
-		p.logs = append(p.logs[:0], p.logs[len(p.logs)-panelLogCap:]...)
+	if len(p.logs) < panelLogCap {
+		p.logs = append(p.logs, e)
+	} else {
+		p.logs[(e.Seq-1)%panelLogCap] = e
 	}
 }
 
@@ -125,7 +126,13 @@ func (p *panelState) logsCopy() []reqLogEntry {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return append([]reqLogEntry(nil), p.logs...)
+	start := p.logSeq % panelLogCap
+	if len(p.logs) < panelLogCap {
+		start = 0
+	}
+	out := make([]reqLogEntry, 0, len(p.logs))
+	out = append(out, p.logs[start:]...)
+	return append(out, p.logs[:start]...)
 }
 
 // recordImage 记一次成功的同步生图（内存环，最近 100 次；重启清空）。
@@ -140,9 +147,10 @@ func (p *panelState) recordImage(rec imageGenRecord) {
 	if rec.TS == 0 {
 		rec.TS = time.Now().Unix()
 	}
-	p.images = append(p.images, rec)
-	if len(p.images) > panelImageCap {
-		p.images = append(p.images[:0], p.images[len(p.images)-panelImageCap:]...)
+	if len(p.images) < panelImageCap {
+		p.images = append(p.images, rec)
+	} else {
+		p.images[(rec.ID-1)%panelImageCap] = rec
 	}
 }
 
@@ -152,10 +160,12 @@ func (p *panelState) imagesCopy() []imageGenRecord {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	out := append([]imageGenRecord(nil), p.images...)
-	// 新的在前
-	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
-		out[i], out[j] = out[j], out[i]
+	var out []imageGenRecord
+	if len(p.images) > 0 {
+		out = make([]imageGenRecord, len(p.images))
+		for i := range out {
+			out[i] = p.images[(p.imgSeq-1-int64(i))%panelImageCap]
+		}
 	}
 	return out
 }
@@ -199,36 +209,45 @@ func pointsErrText(err error) string {
 // refreshAccountPoints 查询某账号积分余额并更新缓存。
 // minGap 内的重复调用直接返回缓存（节流）；同一账号同一时刻最多一个上游请求（单飞）。
 func (svc *Service) refreshAccountPoints(ctx context.Context, acc *Account, minGap time.Duration) pointsState {
+	st, claimed := svc.claimPointsRefresh(acc, minGap, false)
+	if !claimed {
+		return st
+	}
+	return svc.fetchAccountPoints(ctx, acc)
+}
+
+// 在启动 goroutine 前占位，自动和手动刷新共用同一节流窗口。
+func (svc *Service) claimPointsRefresh(acc *Account, minGap time.Duration, auto bool) (pointsState, bool) {
 	p := svc.panel
 	if p == nil || acc == nil {
-		return pointsState{}
+		return pointsState{}, false
 	}
-	now := time.Now()
 	p.pointsMu.Lock()
+	defer p.pointsMu.Unlock()
+	now := time.Now()
 	st := p.points[acc.Name]
 	if st == nil {
 		st = &pointsState{}
 		p.points[acc.Name] = st
 	}
-	if st.Inflight || (!st.LastAttempt.IsZero() && now.Sub(st.LastAttempt) < minGap) {
-		cp := *st
-		p.pointsMu.Unlock()
-		return cp
+	if st.Inflight || now.Sub(st.LastAttempt) < minGap ||
+		(auto && st.HasValue && now.Sub(st.FetchedAt) <= panelAutoStale) {
+		return *st, false
 	}
 	st.Inflight = true
 	st.LastAttempt = now
-	p.pointsMu.Unlock()
+	return *st, true
+}
 
+func (svc *Service) fetchAccountPoints(ctx context.Context, acc *Account) pointsState {
 	cctx, cancel := context.WithTimeout(ctx, panelRefreshTimout)
 	info, err := svc.sk.Points(cctx, acc)
 	cancel()
 
+	p := svc.panel
 	p.pointsMu.Lock()
-	st = p.points[acc.Name]
-	if st == nil {
-		st = &pointsState{}
-		p.points[acc.Name] = st
-	}
+	defer p.pointsMu.Unlock()
+	st := p.points[acc.Name]
 	st.Inflight = false
 	if err != nil {
 		st.Err = pointsErrText(err)
@@ -239,34 +258,16 @@ func (svc *Service) refreshAccountPoints(ctx context.Context, acc *Account, minG
 		st.FetchedAt = time.Now()
 		st.Err = ""
 	}
-	cp := *st
-	p.pointsMu.Unlock()
-	return cp
+	return *st
 }
 
 // kickAccountPointsRefresh 在数据快照过期时起一个后台刷新（不阻塞页面响应）。
 func (svc *Service) kickAccountPointsRefresh(acc *Account) {
-	p := svc.panel
-	if p == nil || acc == nil {
-		return
-	}
-	now := time.Now()
-	p.pointsMu.Lock()
-	st := p.points[acc.Name]
-	need := false
-	if st == nil {
-		need = true
-	} else if !st.Inflight && (st.LastAttempt.IsZero() || now.Sub(st.LastAttempt) >= panelAutoGap) {
-		if !st.HasValue || now.Sub(st.FetchedAt) > panelAutoStale {
-			need = true
-		}
-	}
-	p.pointsMu.Unlock()
-	if !need {
+	if _, claimed := svc.claimPointsRefresh(acc, panelAutoGap, true); !claimed {
 		return
 	}
 	accCopy := *acc
-	go svc.refreshAccountPoints(context.Background(), &accCopy, panelAutoGap)
+	svc.jobs.Go(func() { svc.fetchAccountPoints(svc.background, &accCopy) })
 }
 
 func (svc *Service) pointsSnapshotFor(name string) pointsState {
@@ -460,9 +461,21 @@ func (svc *Service) videoTasksCopy() []*videoTask {
 }
 
 // taskViews 返回最近 panelTaskCap 条任务（新→旧）与任务总数。
-func (svc *Service) taskViews() ([]taskView, int) {
-	out := make([]taskView, 0, svc.ark.Count())
-	for _, t := range svc.ark.List() {
+func taskViews(arkTasks []*ArkTask, videos []*videoTask) ([]taskView, int) {
+	total := len(arkTasks) + len(videos)
+	// 两路各取最近的至多 100 条再合并，历史任务无需构造视图。
+	arkTasks = arkTasks[:min(len(arkTasks), panelTaskCap)]
+	if len(videos) > panelTaskCap {
+		sort.Slice(videos, func(i, j int) bool {
+			if videos[i].CreatedAt != videos[j].CreatedAt {
+				return videos[i].CreatedAt > videos[j].CreatedAt
+			}
+			return videos[i].ID > videos[j].ID
+		})
+		videos = videos[:panelTaskCap]
+	}
+	out := make([]taskView, 0, len(arkTasks)+len(videos))
+	for _, t := range arkTasks {
 		v := taskView{
 			ID:              t.ID,
 			Source:          "ark",
@@ -483,7 +496,7 @@ func (svc *Service) taskViews() ([]taskView, int) {
 			ArtifactBytes:   t.ArtifactBytes,
 			ArtifactWidth:   t.ArtifactWidth,
 			ArtifactHeight:  t.ArtifactHeight,
-			ArtifactError:   truncateRunes(t.ArtifactLastError, 200),
+			ArtifactError:   artifactErrorText(t.ArtifactLastError),
 		}
 		if t.Error != nil {
 			v.Error = truncateRunes(t.Error.Message, 300)
@@ -499,7 +512,7 @@ func (svc *Service) taskViews() ([]taskView, int) {
 		}
 		out = append(out, v)
 	}
-	for _, vt := range svc.videoTasksCopy() {
+	for _, vt := range videos {
 		st := "running"
 		var updated int64
 		if vt.CompletedAt > 0 {
@@ -527,7 +540,6 @@ func (svc *Service) taskViews() ([]taskView, int) {
 		}
 		return out[i].ID > out[j].ID
 	})
-	total := len(out)
 	if len(out) > panelTaskCap {
 		out = out[:panelTaskCap]
 	}
@@ -549,9 +561,10 @@ type artifactView struct {
 	Source    string  `json:"source,omitempty"`
 }
 
-func (svc *Service) artifactViews() ([]artifactView, int) {
-	out := make([]artifactView, 0)
-	for _, t := range svc.ark.List() {
+func artifactViews(arkTasks []*ArkTask, images []imageGenRecord) ([]artifactView, int) {
+	out := make([]artifactView, 0, min(len(arkTasks), panelArtifactCap)+len(images))
+	total := 0
+	for _, t := range arkTasks {
 		if t.Status != arkStatusSucceeded {
 			continue
 		}
@@ -560,6 +573,10 @@ func (svc *Service) artifactViews() ([]artifactView, int) {
 			url = t.VideoURL
 		}
 		if url == "" {
+			continue
+		}
+		total++
+		if total > panelArtifactCap {
 			continue
 		}
 		out = append(out, artifactView{
@@ -577,10 +594,11 @@ func (svc *Service) artifactViews() ([]artifactView, int) {
 			Source:    "ark",
 		})
 	}
-	for _, rec := range svc.panel.imagesCopy() {
+	for _, rec := range images {
 		if rec.URL == "" {
 			continue
 		}
+		total++
 		out = append(out, artifactView{
 			ID:        fmt.Sprintf("img-%d", rec.ID),
 			Kind:      "image",
@@ -598,12 +616,8 @@ func (svc *Service) artifactViews() ([]artifactView, int) {
 		}
 		return out[i].ID > out[j].ID
 	})
-	total := len(out)
 	if len(out) > panelArtifactCap {
 		out = out[:panelArtifactCap]
-	}
-	if out == nil {
-		out = []artifactView{}
 	}
 	return out, total
 }
@@ -1021,19 +1035,20 @@ func (svc *Service) handlePanelStats(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	arkTasks := svc.ark.List()
+	arkTasks := svc.ark.orderedTasks()
 	vTasks := svc.videoTasksCopy()
 	images := svc.panel.imagesCopy()
 
-	// 任务/产物列表分别构建（taskViews/artifactViews 会再读一次 store；数据量小，保持函数独立）
-	tasks, tasksTotal := svc.taskViews()
-	arts, artsTotal := svc.artifactViews()
+	tasks, tasksTotal := taskViews(arkTasks, vTasks)
+	arts, artsTotal := artifactViews(arkTasks, images)
 
 	start := now
 	logN := 0
 	if svc.panel != nil {
 		start = svc.panel.start
-		logN = len(svc.panel.logsCopy())
+		svc.panel.mu.Lock()
+		logN = len(svc.panel.logs)
+		svc.panel.mu.Unlock()
 	}
 	stats := panelStats{
 		Version:             serviceVersion,
@@ -1229,11 +1244,9 @@ func (svc *Service) handleAdminRefreshAccounts(w http.ResponseWriter, r *http.Re
 	var wg sync.WaitGroup
 	for i := range svc.cfg.Accounts {
 		acc := &svc.cfg.Accounts[i]
-		wg.Add(1)
-		go func(a *Account) {
-			defer wg.Done()
-			svc.refreshAccountPoints(r.Context(), a, panelManualGap)
-		}(acc)
+		if _, claimed := svc.claimPointsRefresh(acc, panelManualGap, false); claimed {
+			wg.Go(func() { svc.fetchAccountPoints(r.Context(), acc) })
+		}
 	}
 	wg.Wait()
 	writePanelJSON(w, http.StatusOK, map[string]any{"ok": true, "accounts": svc.accountViews()})
@@ -1306,7 +1319,7 @@ func (w *logResponseWriter) Write(b []byte) (int, error) {
 	if w.status == 0 {
 		w.status = http.StatusOK
 	}
-	if len(w.buf) < logBodyCaptureCap {
+	if w.status >= 400 && len(w.buf) < logBodyCaptureCap {
 		n := logBodyCaptureCap - len(w.buf)
 		if n > len(b) {
 			n = len(b)
@@ -1333,7 +1346,7 @@ func extractAPIError(buf []byte) (code, note string) {
 }
 
 // withRequestLog 记录 API 请求（方法 / 路由模式 / 状态 / 业务码 / 耗时 / 账号）。
-// 面板自身、/healthz、/ 与 /files（路径含 capability 签名，不能落日志）不记录。
+// /files 只记路由模式，路径含签名，不能落日志。
 func (svc *Service) withRequestLog(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
@@ -1356,7 +1369,9 @@ func (svc *Service) withRequestLog(next http.Handler) http.Handler {
 			code, note = extractAPIError(lw.buf)
 		}
 		endpoint := r2.Pattern
-		if endpoint == "" {
+		if endpoint == "" && strings.HasPrefix(path, "/files/") {
+			endpoint = r.Method + " /files/{id}/{sig}/{name}"
+		} else if endpoint == "" {
 			endpoint = r.Method + " " + truncateRunes(path, 120)
 		}
 		svc.panel.recordRequest(reqLogEntry{

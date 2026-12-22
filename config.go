@@ -142,11 +142,18 @@ func LoadConfig(path string) (*Config, error) {
 	if len(cfg.Accounts) == 0 {
 		return nil, fmt.Errorf("no accounts: put accounts[] in config or set SEKO2API_TOKEN / SEKO2API_USER_ID / SEKO2API_CLIENTID")
 	}
+	names := make(map[string]bool, len(cfg.Accounts))
 	for i := range cfg.Accounts {
 		a := &cfg.Accounts[i]
 		if a.Name == "" {
 			a.Name = fmt.Sprintf("acct-%d", i+1)
 		}
+		if names[a.Name] {
+			return nil, fmt.Errorf("duplicate account name %q", a.Name)
+		}
+		names[a.Name] = true
+	}
+	for _, a := range cfg.Accounts {
 		if a.Token == "" || a.UserID == "" || a.ClientID == "" {
 			return nil, fmt.Errorf("account %q: token / user_id / clientid are all required", a.Name)
 		}

@@ -19,11 +19,14 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -34,10 +37,17 @@ type arkStoreFile struct {
 }
 
 type arkStore struct {
-	mu     sync.Mutex
-	path   string
-	secret []byte
-	tasks  map[string]*ArkTask
+	writeMu sync.Mutex
+	path    string
+	secret  []byte
+	current atomic.Pointer[arkSnapshot]
+}
+
+// 发布后 map 和任务均只读。排序结果由同一版本的所有读者共享。
+type arkSnapshot struct {
+	tasks   map[string]*ArkTask
+	once    sync.Once
+	ordered []*ArkTask
 }
 
 // OpenArkStore 打开（或首次创建）文件任务库。路径为空 / 文件损坏 → 报错，不静默降级。
@@ -45,7 +55,7 @@ func OpenArkStore(path string) (*arkStore, error) {
 	if path == "" {
 		return nil, fmt.Errorf("task store path is empty")
 	}
-	s := &arkStore{path: path, tasks: map[string]*ArkTask{}}
+	s := &arkStore{path: path}
 	b, err := os.ReadFile(path)
 	if err != nil {
 		if !os.IsNotExist(err) {
@@ -59,7 +69,7 @@ func OpenArkStore(path string) (*arkStore, error) {
 		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 			return nil, fmt.Errorf("create task store dir: %w", err)
 		}
-		if err := s.persistLocked(); err != nil {
+		if err := s.commit(map[string]*ArkTask{}); err != nil {
 			return nil, err
 		}
 		return s, nil
@@ -73,20 +83,21 @@ func OpenArkStore(path string) (*arkStore, error) {
 		return nil, fmt.Errorf("task store %s: missing or invalid secret", path)
 	}
 	s.secret = sec
-	if f.Tasks != nil {
-		for id, t := range f.Tasks {
-			if t == nil || t.ID == "" {
-				continue // 宽容：跳过脏记录
-			}
-			s.tasks[id] = t
+	if f.Tasks == nil {
+		f.Tasks = map[string]*ArkTask{}
+	}
+	for id, t := range f.Tasks {
+		if t == nil || t.ID == "" {
+			delete(f.Tasks, id)
 		}
 	}
+	s.current.Store(&arkSnapshot{tasks: f.Tasks})
 	return s, nil
 }
 
-// persistLocked 原子落盘：临时文件 → fsync → rename。调用方须持有 s.mu。
-func (s *arkStore) persistLocked() error {
-	f := arkStoreFile{Version: 1, Secret: base64.StdEncoding.EncodeToString(s.secret), Tasks: s.tasks}
+// 写者串行提交，rename 成功后才发布新快照。落盘期间读者仍可访问上一版。
+func (s *arkStore) commit(tasks map[string]*ArkTask) error {
+	f := arkStoreFile{Version: 1, Secret: base64.StdEncoding.EncodeToString(s.secret), Tasks: tasks}
 	b, err := json.Marshal(f)
 	if err != nil {
 		return err
@@ -121,6 +132,7 @@ func (s *arkStore) persistLocked() error {
 		return err
 	}
 	cleanup = false
+	s.current.Store(&arkSnapshot{tasks: tasks})
 	return nil
 }
 
@@ -144,42 +156,77 @@ func (s *arkStore) ArtifactSig(id string) string {
 }
 
 func (s *arkStore) Get(id string) (*ArkTask, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	t, ok := s.tasks[id]
-	if !ok {
-		return nil, false
-	}
-	return cloneArkTask(t), true
+	t, ok := s.current.Load().tasks[id]
+	return cloneArkTask(t), ok
 }
 
-// Put 插入或覆盖一条任务（覆盖用于回调簿记等内部更新）。
+// 仅在启动时恢复上次进程未完成簿记的占位，批量提交一次。
+func (s *arkStore) recoverCallbackClaims() error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	tasks := s.current.Load().tasks
+	var next map[string]*ArkTask
+	for id, t := range tasks {
+		if t.CallbackURL == "" || t.Status == arkStatusCancelled || t.CallbackPushedStatus == "" ||
+			t.CallbackPushedStatus != t.Status || t.CallbackAttempts != 0 || t.CallbackStatus != "" {
+			continue
+		}
+		if next == nil {
+			next = maps.Clone(tasks)
+		}
+		cp := cloneArkTask(t)
+		cp.CallbackPushedStatus = ""
+		next[id] = cp
+	}
+	if next == nil {
+		return nil
+	}
+	return s.commit(next)
+}
+
+var errArkTaskExists = errors.New("ark store: task id already exists")
+
+// ID 碰撞只重试本地记录，不能重复提交已计费的上游任务。
+func (s *arkStore) createWithRetry(t *ArkTask) error {
+	err := s.Create(t)
+	for i := 0; err == errArkTaskExists && i < 8; i++ {
+		t.ID = s.NewID(time.Now())
+		err = s.Create(t)
+	}
+	return err
+}
+
+func (s *arkStore) Create(t *ArkTask) error {
+	return s.put(t, false)
+}
+
+// Put 插入或覆盖一条任务。
 func (s *arkStore) Put(t *ArkTask) error {
+	return s.put(t, true)
+}
+
+func (s *arkStore) put(t *ArkTask, overwrite bool) error {
 	if t == nil || t.ID == "" {
 		return fmt.Errorf("ark store: empty task id")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	cp := cloneArkTask(t)
-	prev, had := s.tasks[t.ID]
-	s.tasks[t.ID] = cp
-	if err := s.persistLocked(); err != nil {
-		if had {
-			s.tasks[t.ID] = prev
-		} else {
-			delete(s.tasks, t.ID)
-		}
-		return err
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	tasks := s.current.Load().tasks
+	if !overwrite && tasks[t.ID] != nil {
+		return errArkTaskExists
 	}
-	return nil
+	next := maps.Clone(tasks)
+	next[t.ID] = cloneArkTask(t)
+	return s.commit(next)
 }
 
 // Update 原子读-改-写：fn 在副本上修改，返回 true 表示有变化 → 落盘并返回新值。
 // fn 在 store 锁内执行，必须快（不做网络 / 不阻塞）。
 func (s *arkStore) Update(id string, fn func(cur *ArkTask) bool) (*ArkTask, bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	cur, ok := s.tasks[id]
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	tasks := s.current.Load().tasks
+	cur, ok := tasks[id]
 	if !ok {
 		return nil, false, os.ErrNotExist
 	}
@@ -187,58 +234,63 @@ func (s *arkStore) Update(id string, fn func(cur *ArkTask) bool) (*ArkTask, bool
 	if !fn(cp) {
 		return cloneArkTask(cur), false, nil
 	}
-	s.tasks[id] = cp
-	if err := s.persistLocked(); err != nil {
-		s.tasks[id] = cur
+	next := maps.Clone(tasks)
+	next[id] = cloneArkTask(cp)
+	if err := s.commit(next); err != nil {
 		return nil, false, err
 	}
-	return cloneArkTask(cp), true, nil
+	return cp, true, nil
 }
 
 func (s *arkStore) Delete(id string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	prev, ok := s.tasks[id]
-	if !ok {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	tasks := s.current.Load().tasks
+	if _, ok := tasks[id]; !ok {
 		return nil
 	}
-	delete(s.tasks, id)
-	if err := s.persistLocked(); err != nil {
-		s.tasks[id] = prev
-		return err
-	}
-	return nil
+	next := maps.Clone(tasks)
+	delete(next, id)
+	return s.commit(next)
 }
 
-// List 返回全部任务的副本（调用方自行过滤 / 排序）。
-func (s *arkStore) List() []*ArkTask {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := make([]*ArkTask, 0, len(s.tasks))
-	for _, t := range s.tasks {
-		out = append(out, cloneArkTask(t))
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].CreatedAt != out[j].CreatedAt {
-			return out[i].CreatedAt > out[j].CreatedAt
+// orderedTasks 只供内部只读遍历，调用者不得修改切片或任务。
+func (s *arkStore) orderedTasks() []*ArkTask {
+	snap := s.current.Load()
+	snap.once.Do(func() {
+		out := make([]*ArkTask, 0, len(snap.tasks))
+		for _, t := range snap.tasks {
+			out = append(out, t)
 		}
-		return out[i].ID > out[j].ID
+		sort.Slice(out, func(i, j int) bool {
+			if out[i].CreatedAt != out[j].CreatedAt {
+				return out[i].CreatedAt > out[j].CreatedAt
+			}
+			return out[i].ID > out[j].ID
+		})
+		snap.ordered = out
 	})
+	return snap.ordered
+}
+
+// List 返回全部任务的独立副本。
+func (s *arkStore) List() []*ArkTask {
+	tasks := s.orderedTasks()
+	out := make([]*ArkTask, len(tasks))
+	for i, t := range tasks {
+		out[i] = cloneArkTask(t)
+	}
 	return out
 }
 
 func (s *arkStore) Count() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return len(s.tasks)
+	return len(s.current.Load().tasks)
 }
 
 const arkIDAlphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
 
 // NewID 生成方舟形状的任务 id：cgt-YYYYMMDDHHMMSS-xxxxx（时间戳按本地时区，与官方示例同形）。
 func (s *arkStore) NewID(now time.Time) string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	for attempt := 0; attempt < 8; attempt++ {
 		var buf [5]byte
 		if _, err := rand.Read(buf[:]); err != nil {
@@ -249,7 +301,7 @@ func (s *arkStore) NewID(now time.Time) string {
 			sb[i] = arkIDAlphabet[int(buf[i])%len(arkIDAlphabet)]
 		}
 		id := "cgt-" + now.Format("20060102150405") + "-" + string(sb[:])
-		if _, exists := s.tasks[id]; !exists {
+		if _, exists := s.current.Load().tasks[id]; !exists {
 			return id
 		}
 	}

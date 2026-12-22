@@ -210,16 +210,15 @@ func ParseSize(raw string, m *ModelDef) (SizePlan, error) {
 			plan.Ratio, haveRatio = rr, true
 			continue
 		}
-		// 像素 WxH
-		if w, h, ok := parsePixels(tok); ok {
-			r := nearestRatio(w, h)
-			plan.Ratio, haveRatio = r, true
-			plan.Res, haveRes = resByArea(w*h), true
-			plan.Pixels, plan.WantW, plan.WantH = true, w, h
-			continue
+		// 像素 WxH、W*H、W×H
+		w, h, ok := parsePixels(tok)
+		if !ok {
+			w, h, ok = parsePixelsMul(tok)
 		}
-		// "1024*1024" / "1024×768"
-		if w, h, ok := parsePixelsMul(tok); ok {
+		if ok {
+			if w > math.MaxInt/h {
+				return plan, fmt.Errorf("pixel area is too large")
+			}
 			r := nearestRatio(w, h)
 			plan.Ratio, haveRatio = r, true
 			plan.Res, haveRes = resByArea(w*h), true
@@ -241,11 +240,7 @@ func ParseSize(raw string, m *ModelDef) (SizePlan, error) {
 	if !containsInt(m.ResTypes, plan.Res.Type) {
 		return plan, fmt.Errorf("resolution %s not supported by %s (supported: 1K, 2K, 4K)", plan.Res.Name, m.Name)
 	}
-	if plan.Pixels {
-		plan.Applied = "ratio_only" // 像素只被吸附到比例+档位；是否 exact 由实际尺寸决定
-	} else {
-		plan.Applied = "ratio_only"
-	}
+	plan.Applied = "ratio_only" // 是否 exact 由实际尺寸决定
 	return plan, nil
 }
 

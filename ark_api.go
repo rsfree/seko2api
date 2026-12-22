@@ -28,6 +28,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -60,7 +61,7 @@ func arkDryRun(r *http.Request) bool {
 func arkErrFromUpstream(err error, stage string) *arkError {
 	var ue *UpstreamError
 	if errors.As(err, &ue) {
-		log.Printf("ark upstream error stage=%s http=%d biz=%d msg=%q", stage, ue.HTTPStatus, ue.BizCode, ue.Msg)
+		log.Printf("ark upstream error stage=%s http=%d biz=%d", stage, ue.HTTPStatus, ue.BizCode)
 		switch {
 		case ue.HTTPStatus == 401 || ue.BizCode == 401 || ue.HTTPStatus == 403 || ue.BizCode == 403:
 			// 渠道凭证失效是服务方的问题：502，不是 401（别让客户端去改请求体）。
@@ -126,9 +127,7 @@ func (svc *Service) handleArkCreate(w http.ResponseWriter, r *http.Request, keyF
 	acc, sem := svc.pickAccount()
 	setReqAccount(r, acc.Name)
 	ctx := r.Context()
-	select {
-	case sem <- struct{}{}:
-	case <-ctx.Done():
+	if !acquireSlot(ctx, sem) {
 		writeArkError(w, &arkError{Status: 504, Code: "RequestTimeout", Type: "RequestTimeout", Message: "request canceled while waiting for a free account slot"})
 		return
 	}
@@ -162,6 +161,7 @@ func (svc *Service) handleArkCreate(w http.ResponseWriter, r *http.Request, keyF
 		ID:                    svc.ark.NewID(time.Now()),
 		UpstreamNodeID:        sub.NodeID,
 		Account:               acc.Name,
+		AccountUserID:         acc.UserID,
 		KeyFingerprint:        keyFP,
 		Model:                 plan.RequestedModel,
 		UpstreamModel:         plan.Model.Upstream,
@@ -183,7 +183,7 @@ func (svc *Service) handleArkCreate(w http.ResponseWriter, r *http.Request, keyF
 		UpdatedAt:             now,
 		StatusHistory:         []arkStatusEvent{{Status: arkStatusRunning, At: now}},
 	}
-	if perr := svc.ark.Put(task); perr != nil {
+	if perr := svc.ark.createWithRetry(task); perr != nil {
 		// 上游已受理（已扣分）但本地记录失败：不能假装没发生，也不能让调用方盲目重试。
 		log.Printf("ark create: persist failed id=%s node=%s err=%v", task.ID, sub.NodeID, perr)
 		writeArkError(w, &arkError{Status: 500, Code: "InternalServiceError", Type: "InternalServerError",
@@ -310,11 +310,7 @@ func (svc *Service) handleArkGet(w http.ResponseWriter, r *http.Request, keyFP s
 	// 终态：直接回记录，不再打扰上游（重启后也能查）。
 	// 成功终态若还没转存（首次抓取失败 / 旧记录），在这里补一次（有次数上限，失败不改变任务状态）。
 	if arkIsTerminal(t.Status) {
-		if t.Status == arkStatusSucceeded && t.ArchivedURL == "" && t.VideoURL != "" {
-			if cur := svc.tryStoreArkArtifact(id); cur != nil {
-				t = cur
-			}
-		}
+		t = svc.archiveAndNotify(r.Context(), t, false, true)
 		writeArkJSON(w, http.StatusOK, renderArkTask(t))
 		return
 	}
@@ -324,14 +320,14 @@ func (svc *Service) handleArkGet(w http.ResponseWriter, r *http.Request, keyFP s
 			writeArkError(w, arkInternal("task state could not be updated"))
 			return
 		}
-		if changed {
-			go svc.arkPushCallback(id)
+		if changed && cur.CallbackURL != "" {
+			svc.dispatchArkCallback(svc.callbackCtx, id, true)
 		}
 		writeArkJSON(w, http.StatusOK, renderArkTask(cur))
 		return
 	}
 
-	acc := svc.accountByName(t.Account)
+	acc := svc.taskAccount(t.Account, t.AccountUserID)
 	if acc == nil {
 		writeArkError(w, arkInternal("task account is not configured"))
 		return
@@ -342,21 +338,12 @@ func (svc *Service) handleArkGet(w http.ResponseWriter, r *http.Request, keyFP s
 		writeArkError(w, arkErrFromUpstream(err, "poll"))
 		return
 	}
-	cur, statusChanged := svc.applyArkObservation(id, observeArkDetail(detail), now)
+	cur, statusChanged := svc.applyArkObservation(id, observeArkDetail(detail), time.Now().Unix())
 	if cur == nil {
 		writeArkError(w, arkInternal("task state could not be updated"))
 		return
 	}
-	// 成功迁移：先把产物抓到本地（video_url 立刻是稳定的自有 URL），再推回调/回包——
-	// 保证回调体与查询响应体是同一份（都带 ArchivedURL）。
-	if cur.Status == arkStatusSucceeded && cur.ArchivedURL == "" {
-		if stored := svc.tryStoreArkArtifact(id); stored != nil {
-			cur = stored
-		}
-	}
-	if statusChanged && cur.CallbackURL != "" {
-		go svc.arkPushCallback(id)
-	}
+	cur = svc.archiveAndNotify(r.Context(), cur, statusChanged, true)
 	writeArkJSON(w, http.StatusOK, renderArkTask(cur))
 }
 
@@ -395,9 +382,10 @@ func (svc *Service) handleArkList(w http.ResponseWriter, r *http.Request, keyFP 
 		pageSize = n
 	}
 
-	all := svc.ark.List() // 已按 created_at desc 排序
-	filtered := make([]*ArkTask, 0, len(all))
-	for _, t := range all {
+	start := (pageNum - 1) * pageSize
+	total := 0
+	items := make([]map[string]any, 0, pageSize)
+	for _, t := range svc.ark.orderedTasks() {
 		if t.KeyFingerprint != keyFP {
 			continue
 		}
@@ -413,20 +401,10 @@ func (svc *Service) handleArkList(w http.ResponseWriter, r *http.Request, keyFP 
 		if len(taskIDs) > 0 && !taskIDs[t.ID] {
 			continue
 		}
-		filtered = append(filtered, t)
-	}
-	total := len(filtered)
-	start := (pageNum - 1) * pageSize
-	if start > total {
-		start = total
-	}
-	end := start + pageSize
-	if end > total {
-		end = total
-	}
-	items := make([]map[string]any, 0, end-start)
-	for _, t := range filtered[start:end] {
-		items = append(items, renderArkTask(t))
+		if total >= start && len(items) < pageSize {
+			items = append(items, renderArkTask(t))
+		}
+		total++
 	}
 	writeArkJSON(w, http.StatusOK, map[string]any{"items": items, "total": total})
 }
@@ -468,53 +446,145 @@ func (svc *Service) handleArkDelete(w http.ResponseWriter, r *http.Request, keyF
 
 // ---- 回调推送（适配层自己实现，不透传上游） ----
 
+func arkCallbackPending(t *ArkTask) bool {
+	return t.CallbackURL != "" && t.Status != arkStatusCancelled && t.CallbackPushedStatus != t.Status
+}
+
+func (svc *Service) callbackReady(t *ArkTask) bool {
+	if !arkCallbackPending(t) {
+		return false
+	}
+	if !svc.canArchive(t) {
+		return true
+	}
+	// 直链兜底必须已有明确失败，且没有另一轮下载正在更新产物。
+	if t.ArtifactAttempts == 0 || t.ArtifactLastError == "" {
+		return false
+	}
+	svc.artifactMu.Lock()
+	defer svc.artifactMu.Unlock()
+	return svc.artifactBusy[t.ID] == nil
+}
+
+func (svc *Service) archiveAndNotify(ctx context.Context, t *ArkTask, changed, async bool) *ArkTask {
+	if svc.canArchive(t) {
+		stored := svc.archiveArkTask(ctx, t.ID)
+		if stored == nil {
+			return t
+		}
+		// 仅首次迁移且本次确实抓取失败时允许直链兜底。等待取消或未取得槽位不算失败。
+		if svc.canArchive(stored) && (!changed || stored.ArtifactAttempts <= t.ArtifactAttempts) {
+			return stored
+		}
+		t = stored
+	}
+	if (changed || arkIsTerminal(t.Status)) && arkCallbackPending(t) {
+		svc.dispatchArkCallback(svc.callbackCtx, t.ID, async)
+	}
+	return t
+}
+
+func (svc *Service) tryCallbackSlot() bool {
+	select {
+	case svc.callbackSlots <- struct{}{}:
+		return true
+	default:
+	}
+	// 标记后再试一次，覆盖首次尝试与设置标记之间恰好释放槽位的竞态。
+	svc.callbackOverflow.Store(true)
+	select {
+	case svc.callbackSlots <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (svc *Service) dispatchArkCallback(ctx context.Context, id string, async bool) {
+	if ctx.Err() != nil || !svc.tryCallbackSlot() {
+		return
+	}
+	deliver := func(id string) {
+		defer func() { <-svc.callbackSlots }()
+		svc.arkPushCallback(ctx, id)
+	}
+	push := func() {
+		deliver(id)
+		// 只有发生过满槽才扫描，复用当前投递协程，新的满槽由下一次释放接力。
+		for ctx.Err() == nil && svc.callbackOverflow.Swap(false) {
+			for _, t := range svc.ark.orderedTasks() {
+				if ctx.Err() != nil {
+					return
+				}
+				if !arkIsTerminal(t.Status) || !svc.callbackReady(t) {
+					continue
+				}
+				if !svc.tryCallbackSlot() {
+					return
+				}
+				deliver(t.ID)
+			}
+		}
+	}
+	if async {
+		svc.jobs.Go(push)
+	} else {
+		push()
+	}
+}
+
 // arkPushCallback 在状态迁移后把「与 GET 同一份序列化」的任务对象 POST 给 callback_url。
 // 幂等：同一状态只推一次（CallbackPushedStatus 占位）；5 秒超时、最多 3 次；cancelled 不推。
-func (svc *Service) arkPushCallback(id string) {
-	claimed := false
-	if _, _, err := svc.ark.Update(id, func(cur *ArkTask) bool {
-		if cur.CallbackURL == "" || cur.Status == arkStatusCancelled {
-			return false
-		}
-		if cur.CallbackPushedStatus == cur.Status {
+func (svc *Service) arkPushCallback(ctx context.Context, id string) {
+	t, claimed, err := svc.ark.Update(id, func(cur *ArkTask) bool {
+		if ctx.Err() != nil || !svc.callbackReady(cur) {
 			return false
 		}
 		cur.CallbackPushedStatus = cur.Status
-		claimed = true
+		cur.CallbackAttempts = 0
+		cur.CallbackStatus = ""
 		return true
-	}); err != nil || !claimed {
-		return
-	}
-	t, ok := svc.ark.Get(id)
-	if !ok {
+	})
+	if err != nil || !claimed {
 		return
 	}
 	body, err := json.Marshal(renderArkTask(t))
 	if err != nil {
 		return
 	}
-	attempts, delivered := svc.postArkCallback(t.CallbackURL, body)
-	_, _, _ = svc.ark.Update(id, func(cur *ArkTask) bool {
+	attempts, delivered := svc.postArkCallback(ctx, t.CallbackURL, body)
+	_, _, err = svc.ark.Update(id, func(cur *ArkTask) bool {
+		if cur.Status != t.Status || cur.CallbackPushedStatus != t.Status {
+			return false
+		}
 		cur.CallbackAttempts = attempts
-		if delivered {
+		if attempts == 0 {
+			cur.CallbackPushedStatus = ""
+		} else if delivered {
 			cur.CallbackStatus = "delivered"
 		} else {
 			cur.CallbackStatus = "failed"
 		}
 		return true
 	})
+	if err != nil {
+		log.Printf("ark callback bookkeeping failed id=%s err=%v", id, err)
+	}
 	log.Printf("ark callback id=%s status=%s attempts=%d delivered=%v", id, t.Status, attempts, delivered)
 }
 
-func (svc *Service) postArkCallback(target string, body []byte) (int, bool) {
+func (svc *Service) postArkCallback(parent context.Context, target string, body []byte) (int, bool) {
 	client := svc.arkHTTP
 	if client == nil {
 		client = newArkCallbackClient()
 	}
 	for i := 1; i <= 3; i++ {
+		if parent.Err() != nil {
+			return i - 1, false
+		}
 		ok := false
 		func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 			defer cancel()
 			req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
 			if err != nil {
@@ -533,7 +603,11 @@ func (svc *Service) postArkCallback(target string, body []byte) (int, bool) {
 			return i, true
 		}
 		if i < 3 {
-			time.Sleep(200 * time.Millisecond)
+			select {
+			case <-parent.Done():
+				return i, false
+			case <-time.After(200 * time.Millisecond):
+			}
 		}
 	}
 	return 3, false
@@ -550,7 +624,7 @@ func (svc *Service) startArkWorker(ctx context.Context) {
 	if interval <= 0 {
 		return
 	}
-	go func() {
+	svc.jobs.Go(func() {
 		t := time.NewTicker(interval)
 		defer t.Stop()
 		for {
@@ -561,42 +635,56 @@ func (svc *Service) startArkWorker(ctx context.Context) {
 				svc.arkWorkerTick(ctx)
 			}
 		}
-	}()
+	})
 }
 
 func (svc *Service) arkWorkerTick(ctx context.Context) {
-	now := time.Now().Unix()
-	for _, t := range svc.ark.List() {
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	slots := make(chan struct{}, 4)
+	for _, t := range svc.ark.orderedTasks() {
+		if ctx.Err() != nil {
+			return
+		}
 		if arkIsTerminal(t.Status) {
-			// 成功但未转存（首次抓取失败 / 旧记录）→ 协调器重试，最多 artifactMaxAttempts 次。
-			if t.Status == arkStatusSucceeded && t.ArchivedURL == "" && t.VideoURL != "" {
-				svc.tryStoreArkArtifact(t.ID)
+			if !svc.canArchive(t) && !arkCallbackPending(t) {
+				continue
 			}
+		} else if t.CallbackURL == "" && !arkExpired(t, time.Now().Unix()) {
 			continue
 		}
-		if arkExpired(t, now) {
-			if cur, changed := svc.expireArkTask(t.ID, now); changed && cur != nil {
-				svc.arkPushCallback(t.ID)
-			}
-			continue
+		if !acquireSlot(ctx, slots) {
+			return
 		}
-		if t.CallbackURL == "" {
-			continue // 无回调的任务只在 GET 时惰性推进
+		wg.Go(func() {
+			defer func() { <-slots }()
+			svc.advanceArkTask(ctx, t)
+		})
+	}
+}
+
+func (svc *Service) advanceArkTask(ctx context.Context, t *ArkTask) {
+	if arkIsTerminal(t.Status) {
+		svc.archiveAndNotify(ctx, t, false, false)
+		return
+	}
+	now := time.Now().Unix()
+	if arkExpired(t, now) {
+		if cur, changed := svc.expireArkTask(t.ID, now); changed && cur != nil && cur.CallbackURL != "" {
+			svc.dispatchArkCallback(svc.callbackCtx, t.ID, false)
 		}
-		acc := svc.accountByName(t.Account)
-		if acc == nil {
-			continue
-		}
-		detail, err := svc.sk.NodeDetail(ctx, acc, t.UpstreamNodeID)
-		if err != nil {
-			continue // 观测期失败：下一轮再试
-		}
-		if cur, changed := svc.applyArkObservation(t.ID, observeArkDetail(detail), now); changed && cur != nil {
-			if cur.Status == arkStatusSucceeded && cur.ArchivedURL == "" {
-				svc.tryStoreArkArtifact(t.ID)
-			}
-			svc.arkPushCallback(t.ID)
-		}
+		return
+	}
+	acc := svc.taskAccount(t.Account, t.AccountUserID)
+	if acc == nil {
+		return
+	}
+	detail, err := svc.sk.NodeDetail(ctx, acc, t.UpstreamNodeID)
+	if err != nil {
+		return // 观测期失败：下一轮再试
+	}
+	if cur, changed := svc.applyArkObservation(t.ID, observeArkDetail(detail), time.Now().Unix()); changed && cur != nil {
+		svc.archiveAndNotify(ctx, cur, true, false)
 	}
 }
 
@@ -609,27 +697,40 @@ func newArkCallbackClient() *http.Client {
 		Proxy:               nil,
 		DialContext:         arkGuardedDialContext,
 		TLSHandshakeTimeout: 5 * time.Second,
+		IdleConnTimeout:     90 * time.Second,
 	}
 	return &http.Client{Timeout: 5 * time.Second, Transport: tr}
 }
 
 func arkGuardedDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	d := &net.Dialer{Timeout: 4 * time.Second}
+	return dialPublic(ctx, network, addr, net.DefaultResolver.LookupIPAddr, d.DialContext)
+}
+
+func dialPublic(ctx context.Context, network, addr string,
+	lookup func(context.Context, string) ([]net.IPAddr, error),
+	dial func(context.Context, string, string) (net.Conn, error)) (net.Conn, error) {
+	// Transport 的拨号可能独立于请求存活，DNS 与所有候选地址共享总期限。
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
 	}
-	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	ips, err := lookup(ctx, host)
 	if err != nil {
 		return nil, err
 	}
 	var firstErr error
 	for _, ipa := range ips {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if !arkIsPublicIP(ipa.IP) {
 			firstErr = errArkCallbackBlocked
 			continue
 		}
-		d := &net.Dialer{Timeout: 4 * time.Second}
-		conn, derr := d.DialContext(ctx, network, net.JoinHostPort(ipa.IP.String(), port))
+		conn, derr := dial(ctx, network, net.JoinHostPort(ipa.IP.String(), port))
 		if derr == nil {
 			return conn, nil
 		}

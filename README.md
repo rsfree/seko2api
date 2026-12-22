@@ -112,9 +112,20 @@ curl http://127.0.0.1:8790/api/v3/contents/generations/tasks/cgt-20261222080000-
 | `sequential_image_generation` | string | — | 不支持，非空即 400 |
 | `aspect_ratio` / `ratio` | string | — | vendor extra：比例（同 `size` 的比例 token，覆盖 `size` 里的比例） |
 | `resolution` | string | — | vendor extra：`1K` / `2K` / `4K`（覆盖 `size` 里的档位） |
-| `background` | string | `auto` | `auto` / `opaque`(保留背景) / `transparent`(透明背景) → 站点的 `backgroundType=1/2/3`。⚠️ 实测 `transparent` 会被上游判 `TIMEOUT`（约 5 分钟，扣 1 分不退，见 §6） |
+| `background` | string | `auto` | `auto`(自动) / `opaque`(保留背景) / `transparent`(透明背景) → 站点的 `backgroundType=1/2/3`。`transparent` 返回 **PNG RGBA（带 alpha）**，`opaque` 返回 JPEG RGB，`auto` 由模型决定（贴纸类 prompt 也会出透明 PNG）。见下方「背景三档」 |
 
 未知字段忽略（不转发）。`mask` 三档处理里本渠道落在第三档：**拒绝**（明确 400，不假装支持）。
+
+**背景三档（`background` → `backgroundType`，2026-12-22 实测，同 prompt「柴犬贴纸」1:1·1K）**：
+
+| 取值 | `backgroundType` | 产物 | 实测 |
+|---|---|---|---|
+| `transparent`（透明背景） | 3 | **PNG RGBA**（URL 后缀 `.png`，alpha=0 约占 60%） | 15.0s / 1 分 / 1024×1024 |
+| `opaque`（保留背景） | 2 | **JPEG RGB**（纯色不透明背景） | 13.4s / 1 分 / 1024×1024 |
+| `auto`（自动） | 1 | 模型自定：普通 prompt → JPEG；贴纸类 prompt → 透明 PNG | 15.2s / 1 分 / 1024×1024（透明） |
+
+> 透明背景曾出现上游不稳定样本（3:4·1K·`transparent` + `b64_json` → 上游 `TIMEOUT` 约 300s、扣 1 分不退，见 §6）。1:1 常规路径已多次成功；
+> 需要透明底时建议 `size=1:1`、`response_format=url`（直接拿 `.png` 直链），并把 `transparent` 的 TIMEOUT 当已知风险。
 
 **参考图（`image`）链路**（v0.5.4，2026-12-22 实测）：
 
@@ -367,7 +378,7 @@ go test ./...     # ~4s：图片 size/别名/积分表/多图终态 + 真实加�
 | 视频 · 1080p / 2k | ❌ 需付费会员（`minMembershipLevel=BASIC`），当前账号 FREE，接口 400 |
 | 图生图 / 多图生图（`image`） | ✅ v0.5.4：上传 OSS → 建画布节点 → `refNodeIds`；最多 14 张（`maxReferenceCount`），JPEG / PNG / WebP，单张 ≤ 7 MiB，支持 data URL / http(s) URL / 裸 base64 |
 | `mask`（蒙版重绘） | ❌ NB3 `gen-image` 没有 mask 参数（重绘是另一个 edit-tool 模型）；显式 400 |
-| `background=transparent` | ⚠️ 上游不稳定：实测 3:4·1K 透明背景被上游判 `TIMEOUT` 且扣 1 分；`opaque` / `auto` 正常 |
+| `background=transparent`（透明背景） | ✅/⚠️ 出 PNG RGBA（带 alpha）；实测 1:1·1K 成功（15s / 1 分 / 1024×1024）；曾有一次 3:4·1K + `b64_json` 被上游判 `TIMEOUT`（扣 1 分不退）。`opaque` 出 JPEG RGB（保留不透明背景）。详细对照见 §2.1「背景三档」 |
 | 视频任务表（`/v1/videos`） | ⚠️ 内存态（重启丢列表）；`id` 即上游 `nodeId`，记录本身在上游保留 |
 | 方舟协议面（`/api/v3/…`） | ✅ 创建/查询/列表/DELETE/回调/dry-run；任务持久化（文件）、凭证绑定、六态归一、错误信封 |
 | 方舟面 · 参考素材（image/video/audio/draft_task） | ❌ 400 UnsupportedParameter（`referenceNodes` 需画布素材节点，未打通） |

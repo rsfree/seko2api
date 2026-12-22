@@ -9,6 +9,7 @@
 - 单二进制、无浏览器运行时：请求/响应的混合加密直接用 [wazero](https://wazero.io) 跑站点自己的 wasm（见 `crypto.go`）
 - 纯 HTTP 调上游：提交（`gen-image` / `multi-ref-video`）→ 轮询节点 `detail` → 取 `genFileUrl`
 - 一个账号一条登录态（Bearer + userId + clientid），可配多个账号轮询
+- **管理面板（v0.6）**：`GET /panel` 单文件控制台（账号池 / 生成调试 / 任务与产物 / 总览 / 用量与成本 / 错误与日志 / 模型与档位 / 运行配置），数据来自公开只读端点 `/v1/stats`、`/admin/config`、`/admin/logs`、`/admin/errors`（凭据脱敏，见 §9）
 - 未支持的能力（图生图 `image`/`mask`、水印、视频参考图、付费分辨率…）**显式 400**，不静默丢参数
 
 > 本项目与商汤科技无关，非官方、未获授权，仅用于本人授权账号的协议互操作与个人学习。
@@ -328,6 +329,7 @@ localStorage.getItem('$_Seko_AI_User_Id')   // → user_id
 go test ./...     # ~4s：图片 size/别名/积分表/多图终态 + 真实加密响应解密向量 + 视频模型与解析
                   #      + 方舟协议面（校验 50+ 用例 / 后缀剥离 / 状态归一 / 白名单 / 假上游全链路 / 持久化 / 回调 / SSRF）
                   #      + 产物转存（签名 URL / 落盘校验 / Range / 失败重试上限 / 删除清理）+ usage.points
+                  #      + 管理面板（/panel 路由与重定向 / 响应脱敏 / 统计聚合 / 请求日志中间件 / 余额刷新节流）
 ```
 
 方舟协议面测试**全部零计费**（假 Seko 上游 + 合成时间，见 `docs/ark-protocol.md` §7）；响应样本已过 `video-adapter` 的 JSON Schema。
@@ -361,9 +363,9 @@ go test ./...     # ~4s：图片 size/别名/积分表/多图终态 + 真实加�
 | 方舟面 · `usage` | ✅ v0.4 `points`（上游实扣）＋ v0.5 `completion_tokens`/`total_tokens`（方舟公式估算，`estimated:true`）；❌ 不做积分↔token 汇率换算 |
 | 方舟面 · 产物文件清理 | ❌ 未做自动清理（`DELETE` 任务会删文件；其余按记录保留策略人工清） |
 | 方舟面 · 记录清理 | ❌ 未做自动 prune |
-| 多账号 / 积分轮换 / 管理面板 | 多账号轮询已支持；面板、签到、积分对账未做 |
+| 多账号 / 积分轮换 / 管理面板 | 多账号轮询已支持；管理面板 `https://seko.1task.cn/panel`（v0.6，公开只读、凭据脱敏，8 个视图）；签到、积分自动对账未做 |
 | 促销到期 | `promoEndAt = 2026-12-22 23:59:59 (+08)`，过期后 `PointsFor` 自动回原价（1K=4/2K=5/4K=10），`usage.points` 以上游 `deductPoints` 为准 |
-| 部署 | 已上线 `ai-prod`（`154.40.45.22`，容器回环 `127.0.0.1:39087`）：**https://seko.1task.cn**（宝塔 nginx + Let's Encrypt，部署声明见 `deploy/ai-prod/`） |
+| 部署 | 已上线 `ai-prod`（`154.40.45.22`，容器回环 `127.0.0.1:39087`）：**https://seko.1task.cn** · 面板 **https://seko.1task.cn/panel**（宝塔 nginx + Let's Encrypt，部署声明见 `deploy/ai-prod/`） |
 
 ---
 
@@ -380,6 +382,9 @@ ark_protocol.go  方舟协议纯转换层：请求校验 / 弱校验后缀剥离
 ark_store.go     方舟任务文件库（原子写、跨实例可读）+ API Key 指纹（HMAC）
 ark_api.go       方舟面 HTTP handler + dry-run + 回调推送（SSRF 守卫）+ 后台协调器
 artifact.go      产物转存：抓上游 mp4、校验、原子落盘、签名 capability URL 下载端点
+panel.go       管理面板后端：/panel 页面 + /v1/stats、/admin/* 只读数据端点 + 请求日志中间件 + 积分缓存
+panel.html     管理面板前端（单文件，go:embed；零外部依赖）
+panel_test.go  面板零计费测试（路由 / 脱敏 / 聚合 / 日志中间件 / 刷新节流）
 api.go         HTTP handler：/v1/images/generations、/v1/models、/healthz、错误映射、图片尺寸探测
 errors.go      方舟错误信封
 assets/seko_wasm_20260909123627_bg.wasm   站点 wasm（sha256 3392ea1d…76cfb，137,513 B）
@@ -405,3 +410,45 @@ docs/ark-protocol.md                      方舟协议面：映射 / 降级矩�
 - 容器镜像：`ghcr.io/rsfree/seko2api:<版本>`、`:sha-<7位>`（git tag 带 `v` 前缀，镜像 tag 不带）；当前最大版本才另推 `:latest`，补发旧 tag 不会把 `latest` 倒回去。
 - 冒烟在推镜像之前：起容器 → `/healthz` 版本 == 发布版本 → 无 key `401` → 带 key `/v1/models` 200 且模型齐全 → 伪造签名的 `/files/...` 404。
 - 版本号只存 git tag；源码里的 `serviceVersion` 由 bump 提交写回（`GITHUB_TOKEN` 推送的提交不会触发新 workflow）。
+
+---
+
+## 9. 管理面板（/panel）
+
+**https://seko.1task.cn/panel**（本地：`http://127.0.0.1:8790/panel`；`/` 与 `/panel/` 307 到 `/panel`）。
+参照 miora2api 控制台的结构与视觉：左侧 8 个视图，冷石墨深色 / 可切浅色，30s 轮询（页面不可见时跳过）。
+
+| 分组 | 视图 | 内容 |
+|---|---|---|
+| 运营 | 账号池 `#accounts` | 账号（user_id / clientid 掩码、JWT 昵称与长度）、画布配置、积分余额（缓存 60s、点击刷新）、并发占用、异常提示条 |
+| 运营 | 生成调试 `#generate` | 浏览器**直接带 API Key** 调 `/v1/images/generations`（同步）或 `/v1/videos`（异步：提交 → 查询 → 下载），展示请求与响应；密钥只存本浏览器（可选 localStorage），不经过面板接口 |
+| 运营 | 任务与产物 `#tasks` | 方舟协议面（持久化）+ `/v1/videos`（内存）最近 100 条任务、积分（实扣/预估）、详情弹窗；转存视频与本次进程内生图产物画廊 |
+| 观测 | 总览 `#overview` | 积分合计、任务状态、按模型用量、系统状态（版本、运行时长、配置摘要、促销窗口） |
+| 观测 | 用量与成本 `#usage` | 实扣/预估积分、图片生成次数、估算 token；成本矩阵（来源 × 模型 × 档位）、同步生图记录、计费口径说明 |
+| 观测 | 错误与日志 `#errors` | 成功率、按业务码 / HTTP 状态 / 端点聚合、请求日志（最近 200 条展示，内存环 500 条，可过滤） |
+| 配置 | 模型与档位 `#models` | `seko-nb3` 档位促销/原价、`seko-video-2.0` 档位单价与会员要求、促销窗口 |
+| 配置 | 运行配置 `#config` | 只读运行配置快照（`/admin/config`）、面板数据端点、接口端点速查、运行备忘 |
+
+数据端点（公开只读，不要求 API Key）：
+
+| 端点 | 说明 |
+|---|---|
+| `GET /v1/stats` | 主数据源：accounts / tasks / artifacts / images / models / promo / usage |
+| `GET /admin/config` | 运行配置快照：凭据只给数量（`api_keys_count`），不给值 |
+| `GET /admin/logs?limit=200` | 请求日志：方法、路由模式（如 `GET /api/v3/contents/generations/tasks/{id}`）、状态、业务码、耗时、账号、备注 |
+| `GET /admin/errors?days=7` | 错误聚合：按业务码 / HTTP 状态 / 端点（基于内存环留存） |
+| `POST /admin/accounts/refresh` | 刷新全部账号积分余额（上游只读查询；服务端 3s 节流，60s 后台自动过期刷新） |
+| `POST /admin/accounts/{name}/refresh` | 刷新单个账号余额 |
+
+设计约束（对抗审查要点）：
+
+- **不回传凭据原文**：账号 token 只给长度与 JWT `userName` 昵称；`user_id` / `clientid` 掩码；API Key 只给数量。
+  但面板**公网可读**（与 miora2api 一致，未加登录）⇒ 任务 Prompt、产物下载 URL（含 `/files/{id}/{sig}` 签名）、
+  请求日志对所有能访问 `https://seko.1task.cn/panel` 的人可见；对隐私敏感时应在 nginx 入口层挡掉 `/panel`、`/admin/`、`/v1/stats`（`return 404`）并只走 SSH 隧道。
+- **匿名访问者无法借面板扣积分**：服务端不提供生成写端点；生成调试由浏览器带 API Key 直连 `/v1/*`。
+  余额刷新是唯一的上游写触发点，但只读且服务端节流（≤1 次 / 3s / 账号）。
+- **日志不落 capability 签名**：中间件用 Go 1.22 路由模式（`r.Pattern`）作为端点名，`/files/{id}/{sig}/{name}` 的真实签名不会进日志；
+  面板自身、`/admin/*`、`/v1/stats`、`/healthz` 不记录。
+- **XSS**：前端所有动态文本（Prompt、错误、账号名、日志备注）经 `esc()` 转义后写入；URL 只允许 `http(s)://` 或站内 `/` 路径；
+  页面带严格 CSP（`default-src 'none'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' https: data:; media-src 'self' https:`）。
+- 请求日志（500 条）、同步生图记录（100 条）、`/v1/videos` 内存任务重启清空；方舟任务与积分缓存同进程生命周期。

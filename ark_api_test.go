@@ -38,11 +38,13 @@ type fakeSeko struct {
 	genVideoRes  string
 	genVideoCode int
 	checkOK      bool
+	pointsTotal  float64
+	pointsUsed   float64
 }
 
 func newFakeSeko(t *testing.T) *fakeSeko {
 	t.Helper()
-	f := &fakeSeko{t: t, genVideoCode: 200, detailCode: 200, checkOK: true}
+	f := &fakeSeko{t: t, genVideoCode: 200, detailCode: 200, checkOK: true, pointsTotal: 110}
 	f.genVideoRes = `{"code":200,"msg":"操作成功","data":{"nodeId":"node-1","nodeGenId":"gen-1","nodeGenIds":null}}`
 	f.setDetail("GENERATING", "", 0)
 
@@ -53,6 +55,14 @@ func newFakeSeko(t *testing.T) *fakeSeko {
 		ok := f.checkOK
 		f.mu.Unlock()
 		b, _ := json.Marshal(map[string]any{"code": 200, "msg": "操作成功", "data": ok})
+		_, _ = w.Write(b)
+	})
+	mux.HandleFunc("/guodong-api/guodong-point-fusion/v1/points/view/current", func(w http.ResponseWriter, r *http.Request) {
+		f.record(r)
+		f.mu.Lock()
+		total, used := f.pointsTotal, f.pointsUsed
+		f.mu.Unlock()
+		b, _ := json.Marshal(map[string]any{"code": 200, "msg": "操作成功", "data": map[string]any{"total": total, "usedTotal": used}})
 		_, _ = w.Write(b)
 	})
 	mux.HandleFunc("/seko-api/seko-canvas/v1/canvas", func(w http.ResponseWriter, r *http.Request) {
@@ -138,6 +148,12 @@ func (f *fakeSeko) setDetailHTTP(code int, raw string) {
 func (f *fakeSeko) setGenVideo(code int, body string) {
 	f.mu.Lock()
 	f.genVideoCode, f.genVideoRes = code, body
+	f.mu.Unlock()
+}
+
+func (f *fakeSeko) setPoints(total, used float64) {
+	f.mu.Lock()
+	f.pointsTotal, f.pointsUsed = total, used
 	f.mu.Unlock()
 }
 

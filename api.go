@@ -8,6 +8,8 @@ package main
 //	GET  /v1/videos/{id}/content  视频成片下载
 //	GET  /v1/models               OpenAI 风格模型列表（图片 + 视频）
 //	GET  /healthz                 轻量健康检查（不碰上游）
+//	GET  /panel                   管理面板（单文件控制台；/ 与 /panel/ 307 到此）
+//	GET  /v1/stats、/admin/*      面板只读数据端点（凭据脱敏，见 panel.go）
 //
 // 错误一律 {"error":{"code":"<方舟码>","message":"..."}}；不回显上游地址/上游原始报文。
 
@@ -50,6 +52,9 @@ type Service struct {
 	artifactHTTP *http.Client
 	artifactMu   sync.Mutex
 	artifactBusy map[string]bool
+
+	// 管理面板（v0.6）：请求日志环 / 生图记录 / 积分缓存（见 panel.go）。
+	panel *panelState
 }
 
 func NewService(cfg *Config, sk *Seko) (*Service, error) {
@@ -68,6 +73,7 @@ func NewService(cfg *Config, sk *Seko) (*Service, error) {
 		arkHTTP:  newArkCallbackClient(),
 
 		artifactBusy: map[string]bool{},
+		panel:        newPanelState(),
 		artifactHTTP: &http.Client{Transport: &http.Transport{
 			Proxy:                 http.ProxyFromEnvironment,
 			TLSHandshakeTimeout:   10 * time.Second,
@@ -97,7 +103,19 @@ func (svc *Service) Routes() http.Handler {
 
 	// 产物转存下载（capability URL：路径里的签名即凭证，不查 API Key）。
 	mux.HandleFunc("GET /files/{id}/{sig}/{name}", svc.handleArkFile)
-	return mux
+
+	// 管理面板（公开只读；凭据脱敏；详见 panel.go）。
+	mux.HandleFunc("GET /panel", svc.handlePanel)
+	mux.HandleFunc("GET /panel/{$}", svc.handlePanelSlash)
+	mux.HandleFunc("GET /{$}", svc.handleRootRedirect)
+	mux.HandleFunc("GET /v1/stats", svc.handlePanelStats)
+	mux.HandleFunc("GET /admin/config", svc.handleAdminConfig)
+	mux.HandleFunc("GET /admin/logs", svc.handleAdminLogs)
+	mux.HandleFunc("GET /admin/errors", svc.handleAdminErrors)
+	mux.HandleFunc("POST /admin/accounts/refresh", svc.handleAdminRefreshAccounts)
+	mux.HandleFunc("POST /admin/accounts/{name}/refresh", svc.handleAdminRefreshAccount)
+
+	return svc.withRequestLog(mux)
 }
 
 // ---- 鉴权 ----
@@ -300,6 +318,7 @@ func (svc *Service) handleImagesGenerations(w http.ResponseWriter, r *http.Reque
 
 	// 账号与并发闸
 	acc, sem := svc.pickAccount()
+	setReqAccount(r, acc.Name)
 	ctx := r.Context()
 	select {
 	case sem <- struct{}{}:
@@ -429,6 +448,25 @@ func (svc *Service) handleImagesGenerations(w http.ResponseWriter, r *http.Reque
 
 	log.Printf("gen done model=%s requested=%q n=%d node=%s elapsed=%s points=%.0f size=%s",
 		model.Name, req.Size, len(data), nodeID, time.Since(start).Round(time.Millisecond), points, resp.Size)
+	if svc.panel != nil {
+		firstURL := ""
+		if len(data) > 0 {
+			firstURL = data[0].URL
+		}
+		svc.panel.recordImage(imageGenRecord{
+			TS:            time.Now().Unix(),
+			Model:         model.Name,
+			Account:       acc.Name,
+			Count:         len(data),
+			Size:          resp.Size,
+			SizeRequested: resp.SizeRequested,
+			SizeApplied:   resp.SizeApplied,
+			Points:        points,
+			ElapsedMS:     time.Since(start).Milliseconds(),
+			Prompt:        truncateRunes(prompt, 300),
+			URL:           firstURL,
+		})
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
 }

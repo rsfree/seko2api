@@ -1,6 +1,6 @@
 # seko2api · ai-prod 运维说明
 
-公网入口：**https://seko.1task.cn** 　本机回环：`127.0.0.1:39087` → 容器 `8790`
+公网入口：**https://seko.1task.cn**（管理面板 **/panel**） 　本机回环：`127.0.0.1:39087` → 容器 `8790`
 源：github.com/rsfree/seko2api 　宿主：ai-prod = `154.40.45.22`（经 jump 跳板：`ssh jump 'ssh ai-prod ...'`）
 
 ## 目录

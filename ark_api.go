@@ -124,6 +124,7 @@ func (svc *Service) handleArkCreate(w http.ResponseWriter, r *http.Request, keyF
 	}
 
 	acc, sem := svc.pickAccount()
+	setReqAccount(r, acc.Name)
 	ctx := r.Context()
 	select {
 	case sem <- struct{}{}:

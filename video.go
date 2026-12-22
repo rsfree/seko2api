@@ -299,6 +299,7 @@ func (svc *Service) handleVideoCreate(w http.ResponseWriter, r *http.Request) {
 
 	// 积分闸 + 并发闸
 	acc, sem := svc.pickAccount()
+	setReqAccount(r, acc.Name)
 	ctx := r.Context()
 	select {
 	case sem <- struct{}{}:

@@ -8,7 +8,9 @@
 #   - 端口只绑回环 127.0.0.1:39087（公网入口一律 nginx + seko.1task.cn）。
 #   - 配置目录挂载 ./conf:/config（Dockerfile ENTRYPOINT 读 /config/config.json）。
 #   - 容器内监听 0.0.0.0:8790（由 SEKO2API_LISTEN 覆盖 config 里的 127.0.0.1）。
-#   - 任务库/产物落在 ./data:/data（config 里是相对路径 data/...，镜像 WORKDIR 为 /）。
+#   - 任务库/产物落在 ./data:/data：必须用**绝对路径** /data/...（下面 env 显式指定 + working_dir: /）。
+#     ⚠️ distroless nonroot 镜像默认 WORKDIR=/home/nonroot，config 里写相对路径 data/... 会落到容器可写层，
+#     重建即丢（2026-12-22 实测踩坑）——所以这里不再依赖相对路径。
 #   - 镜像基于 distroless nonroot（uid 65532）⇒ 宿主 ./conf ./data 须 chown 65532:65532。
 name: seko2api
 
@@ -18,9 +20,13 @@ services:
     container_name: seko2api
     restart: unless-stopped
     user: "65532:65532"
+    working_dir: /
     environment:
       TZ: Asia/Shanghai
       SEKO2API_LISTEN: "0.0.0.0:8790"
+      # 任务库与产物必须落在挂载卷 /data（bind: ./data）；覆盖 config 里的相对路径
+      SEKO2API_TASK_STORE_PATH: "/data/ark_tasks.json"
+      SEKO2API_ARTIFACT_DIR: "/data/artifacts"
     ports:
       # 仅回环；公网走 seko.1task.cn（见 nginx/）
       - "127.0.0.1:39087:8790"

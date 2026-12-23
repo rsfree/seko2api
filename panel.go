@@ -6,7 +6,7 @@ package main
 //
 // 公开数据端点（只读，不回传账号 token / API Key 原文，凭据只给掩码或长度）：
 //
-//	GET  /v1/stats                      账号池 / 任务 / 产物 / 模型 / 用量 主数据源
+//	GET  /v1/stats                      账号池（含 source/disabled/usable/daily_login_*） / 任务 / 产物 / 模型 / 用量 主数据源
 //	GET  /admin/config                  运行配置快照（凭据只给数量）
 //	GET  /admin/logs?limit=200          请求日志（内存环形缓冲，最近 500 条）
 //	GET  /admin/errors?days=7           错误聚合（按业务码 / HTTP 状态 / 端点）
@@ -14,6 +14,9 @@ package main
 //	POST /admin/accounts/{name}/refresh 刷新单个账号积分余额
 //	POST /admin/accounts/claim-daily    立即领取所有账号的当日登录积分（daily.go；已领跳过、幂等）
 //	POST /admin/accounts/{name}/claim-daily 立即领取单个账号的当日登录积分
+//	POST /admin/accounts                添加账号 / DELETE 删除面板账号 / disable · enable 启停 / reconcile 对账（panel_accounts.go）
+//	GET  /admin/points/history          余额流水（本服务观测留痕）；GET /admin/points/logs 上游积分明细
+//	GET  /admin/model-redirect          模型重定向规则（PUT 整表替换，即时生效）
 //
 // 面板里的「生成调试」由浏览器直接带 API Key 调 /v1/* 接口完成，
 // 服务端不提供任何会消耗积分的写端点，匿名访问者无法借面板扣积分。
@@ -27,6 +30,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -88,6 +92,20 @@ type pointsState struct {
 	Inflight    bool
 }
 
+// pointsEvent 是一次观测到的余额变化（余额流水，对齐 miora2api 面板「余额流水」）。
+// Before=nil 表示该账号首次观测（初始余额）；Delta=nil 同理。
+type pointsEvent struct {
+	TS      int64    `json:"ts"`
+	Account string   `json:"account"`
+	Before  *float64 `json:"before"`
+	After   float64  `json:"after"`
+	Delta   *float64 `json:"delta"`
+	Source  string   `json:"source"` // init | refresh | claim
+	Note    string   `json:"note,omitempty"`
+}
+
+const panelPointsHistCap = 300
+
 type panelState struct {
 	start time.Time
 
@@ -97,8 +115,9 @@ type panelState struct {
 	images []imageGenRecord
 	imgSeq int64
 
-	pointsMu sync.Mutex
-	points   map[string]*pointsState
+	pointsMu   sync.Mutex
+	points     map[string]*pointsState
+	pointsHist []pointsEvent // 余额流水（观测留痕，环 300 条，旧→新）
 }
 
 func newPanelState() *panelState {
@@ -252,7 +271,7 @@ func (svc *Service) fetchAccountPoints(ctx context.Context, acc *Account) points
 	defer p.pointsMu.Unlock()
 	st := p.points[acc.Name]
 	st.Inflight = false
-	updatePointsState(st, info, err)
+	svc.applyPointsLocked(acc.Name, st, info, err, "refresh")
 	return *st
 }
 
@@ -274,21 +293,97 @@ func (svc *Service) refreshPointsAfterClaim(ctx context.Context, acc *Account) {
 		st = &pointsState{}
 		p.points[acc.Name] = st
 	}
-	updatePointsState(st, info, err)
+	svc.applyPointsLocked(acc.Name, st, info, err, "claim")
 }
 
-// updatePointsState 把一次余额查询结果写进缓存条目（调用方持 pointsMu）。
+// applyPointsLocked 把一次余额查询结果写进缓存条目并留痕（调用方持 pointsMu）。
 // 失败只记错误文本并保留旧余额；成功刷新余额并清空错误。
-func updatePointsState(st *pointsState, info *PointsInfo, err error) {
+// 余额流水：首次观测记 init；以后只在 total 变化时记一条（delta = after - before）。
+func (svc *Service) applyPointsLocked(name string, st *pointsState, info *PointsInfo, err error, source string) {
 	if err != nil {
 		st.Err = upstreamErrText(err)
-	} else if info != nil {
-		st.HasValue = true
-		st.Total = info.Total
-		st.Used = info.UsedTotal
-		st.FetchedAt = time.Now()
-		st.Err = ""
+		return
 	}
+	if info == nil {
+		return
+	}
+	before := 0.0
+	had := st.HasValue
+	if had {
+		before = st.Total
+	}
+	st.HasValue = true
+	st.Total = info.Total
+	st.Used = info.UsedTotal
+	st.FetchedAt = time.Now()
+	st.Err = ""
+	if had && before == info.Total {
+		return
+	}
+	if svc.panel == nil {
+		return
+	}
+	ev := pointsEvent{TS: time.Now().Unix(), Account: name, After: info.Total, Source: source}
+	if had {
+		b := before
+		d := info.Total - before
+		ev.Before = &b
+		ev.Delta = &d
+	} else {
+		ev.Source = "init"
+		ev.Note = "首次观测"
+	}
+	p := svc.panel
+	if len(p.pointsHist) < panelPointsHistCap {
+		p.pointsHist = append(p.pointsHist, ev)
+	} else {
+		copy(p.pointsHist, p.pointsHist[1:])
+		p.pointsHist[len(p.pointsHist)-1] = ev
+	}
+}
+
+// clearAccountPoints 在删除面板账号时清掉它的积分缓存与流水。
+func (svc *Service) clearAccountPoints(name string) {
+	p := svc.panel
+	if p == nil {
+		return
+	}
+	p.pointsMu.Lock()
+	defer p.pointsMu.Unlock()
+	delete(p.points, name)
+	kept := p.pointsHist[:0]
+	for _, ev := range p.pointsHist {
+		if ev.Account != name {
+			kept = append(kept, ev)
+		}
+	}
+	p.pointsHist = kept
+}
+
+// pointsHistory 返回余额流水（新→旧）与汇总（入账 / 消耗 / 条数）。
+func (svc *Service) pointsHistory() ([]pointsEvent, map[string]any) {
+	p := svc.panel
+	if p == nil {
+		return []pointsEvent{}, map[string]any{"gained": 0.0, "spent": 0.0, "events": 0, "changes": 0}
+	}
+	p.pointsMu.Lock()
+	defer p.pointsMu.Unlock()
+	out := make([]pointsEvent, 0, len(p.pointsHist))
+	var gained, spent float64
+	changes := 0
+	for i := len(p.pointsHist) - 1; i >= 0; i-- {
+		ev := p.pointsHist[i]
+		out = append(out, ev)
+		if ev.Delta != nil {
+			changes++
+			if *ev.Delta > 0 {
+				gained += *ev.Delta
+			} else {
+				spent += -*ev.Delta
+			}
+		}
+	}
+	return out, map[string]any{"gained": gained, "spent": spent, "events": len(out), "changes": changes}
 }
 
 // kickAccountPointsRefresh 在数据快照过期时起一个后台刷新（不阻塞页面响应）。
@@ -438,15 +533,21 @@ type accountView struct {
 	DailyLoginAt     int64  `json:"daily_login_at,omitempty"`
 	DailyLoginResult string `json:"daily_login_result,omitempty"` // claimed | already
 	DailyLoginError  string `json:"daily_login_error,omitempty"`
-	Active           int    `json:"active"`
-	Capacity         int    `json:"capacity"`
-	Status           string `json:"status"` // ok | warn
+	// 账号池运维（对齐 miora2api 面板）：source=config|panel（panel 账号可删除）；disabled=已禁用。
+	Source   string `json:"source"`
+	Disabled bool   `json:"disabled"`
+	// Usable=启用 且 无余额查询错误 且 无签到失败（面板「可用」统计口径）。
+	Usable   bool   `json:"usable"`
+	Active   int    `json:"active"`
+	Capacity int    `json:"capacity"`
+	Status   string `json:"status"` // ok | warn | disabled
 }
 
 func (svc *Service) accountViews() []accountView {
-	out := make([]accountView, 0, len(svc.cfg.Accounts))
-	for i := range svc.cfg.Accounts {
-		acc := &svc.cfg.Accounts[i]
+	entries := svc.accts.list()
+	out := make([]accountView, 0, len(entries))
+	for _, e := range entries {
+		acc := e.Acc
 		v := accountView{
 			Name:             acc.Name,
 			UserID:           maskMiddle(acc.UserID, 4, 4),
@@ -455,13 +556,12 @@ func (svc *Service) accountViews() []accountView {
 			TokenSubject:     jwtSubject(acc.Token),
 			CanvasID:         acc.CanvasID,
 			CanvasConfigured: acc.CanvasID != "",
-			Capacity:         svc.cfg.MaxConcurrentPerAccount,
+			Capacity:         cap(e.Sem),
+			Source:           e.Source,
+			Disabled:         e.Disabled,
 			Status:           "ok",
 		}
-		if i < len(svc.acctSem) {
-			v.Active = len(svc.acctSem[i])
-			v.Capacity = cap(svc.acctSem[i])
-		}
+		v.Active = len(e.Sem)
 		if !v.CanvasConfigured {
 			svc.canvasMu.Lock()
 			if id, ok := svc.canvasID[acc.Name]; ok && id != "" {
@@ -486,9 +586,26 @@ func (svc *Service) accountViews() []accountView {
 		}
 		v.DailyLoginToday, v.DailyLoginDate, v.DailyLoginAt, v.DailyLoginResult, v.DailyLoginError =
 			dailyLoginView(svc.dailyLoginSnapshot(acc.Name), svc.now())
+		if e.Disabled {
+			v.Status = "disabled"
+			v.Usable = false
+		} else {
+			v.Usable = v.PointsError == "" && (v.DailyLoginToday || v.DailyLoginError == "")
+		}
 		out = append(out, v)
 	}
 	return out
+}
+
+// accountViewByName 返回单个账号的视图（找不到返回 nil）。
+func (svc *Service) accountViewByName(name string) *accountView {
+	views := svc.accountViews()
+	for i := range views {
+		if views[i].Name == name {
+			return &views[i]
+		}
+	}
+	return nil
 }
 
 type taskView struct {
@@ -1087,8 +1204,9 @@ type panelStats struct {
 
 func (svc *Service) handlePanelStats(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
-	for i := range svc.cfg.Accounts {
-		svc.kickAccountPointsRefresh(&svc.cfg.Accounts[i])
+	for _, e := range svc.accts.list() {
+		acc := e.Acc
+		svc.kickAccountPointsRefresh(&acc)
 	}
 	accounts := svc.accountViews()
 
@@ -1147,30 +1265,52 @@ func (svc *Service) handlePanelStats(w http.ResponseWriter, r *http.Request) {
 }
 
 type panelConfigView struct {
-	Version                 string `json:"version"`
-	Listen                  string `json:"listen"`
-	DefaultModel            string `json:"default_model"`
-	AccountsCount           int    `json:"accounts_count"`
-	APIKeysCount            int    `json:"api_keys_count"`
-	PollIntervalMS          int    `json:"poll_interval_ms"`
-	GenerationTimeoutS      int    `json:"generation_timeout_s"`
-	MaxConcurrentPerAccount int    `json:"max_concurrent_per_account"`
-	TaskStorePath           string `json:"task_store_path"`
-	ArkWorkerIntervalS      int    `json:"ark_worker_interval_s"`
-	ArtifactWaitS           int    `json:"artifact_wait_s"`
-	ArtifactEnabled         bool   `json:"artifact_enabled"`
-	ArtifactDir             string `json:"artifact_dir"`
-	ArtifactBaseURL         string `json:"artifact_base_url"`
-	ArtifactFetchTimeoutS   int    `json:"artifact_fetch_timeout_s"`
-	ArtifactMaxMB           int    `json:"artifact_max_mb"`
-	TaskRetentionDays       int    `json:"task_retention_days"`
-	TaskMaxCount            int    `json:"task_max_count"`
-	PanelAuthEnabled        bool   `json:"panel_auth_enabled"`
-	APIKeyRateLimitRPM      int    `json:"api_key_rate_limit_rpm"`
-	MaxWaitingRequests      int    `json:"max_waiting_requests"`
-	DailyLoginAuto          bool   `json:"daily_login_auto"`
-	UptimeS                 int64  `json:"uptime_s"`
-	StartedAt               int64  `json:"started_at"`
+	Version                 string      `json:"version"`
+	Listen                  string      `json:"listen"`
+	DefaultModel            string      `json:"default_model"`
+	AccountsCount           int         `json:"accounts_count"`
+	APIKeysCount            int         `json:"api_keys_count"`
+	PollIntervalMS          int         `json:"poll_interval_ms"`
+	GenerationTimeoutS      int         `json:"generation_timeout_s"`
+	MaxConcurrentPerAccount int         `json:"max_concurrent_per_account"`
+	TaskStorePath           string      `json:"task_store_path"`
+	ArkWorkerIntervalS      int         `json:"ark_worker_interval_s"`
+	ArtifactWaitS           int         `json:"artifact_wait_s"`
+	ArtifactEnabled         bool        `json:"artifact_enabled"`
+	ArtifactDir             string      `json:"artifact_dir"`
+	ArtifactBaseURL         string      `json:"artifact_base_url"`
+	ArtifactFetchTimeoutS   int         `json:"artifact_fetch_timeout_s"`
+	ArtifactMaxMB           int         `json:"artifact_max_mb"`
+	TaskRetentionDays       int         `json:"task_retention_days"`
+	TaskMaxCount            int         `json:"task_max_count"`
+	PanelAuthEnabled        bool        `json:"panel_auth_enabled"`
+	APIKeyRateLimitRPM      int         `json:"api_key_rate_limit_rpm"`
+	MaxWaitingRequests      int         `json:"max_waiting_requests"`
+	DailyLoginAuto          bool        `json:"daily_login_auto"`
+	Env                     [][2]string `json:"env"`
+	UptimeS                 int64       `json:"uptime_s"`
+	StartedAt               int64       `json:"started_at"`
+}
+
+// envView 列出运行环境里的 SEKO2API_* 变量（名称 + 值；疑似凭据的值只显示「已设置（隐藏）」）。
+func envView() [][2]string {
+	out := [][2]string{}
+	for _, kv := range os.Environ() {
+		name, val, ok := strings.Cut(kv, "=")
+		if !ok || !strings.HasPrefix(name, "SEKO2API_") {
+			continue
+		}
+		un := strings.ToUpper(name)
+		for _, kw := range []string{"TOKEN", "KEY", "AUTH", "SECRET", "CLIENTID", "USER_ID"} {
+			if strings.Contains(un, kw) {
+				val = "已设置（隐藏）"
+				break
+			}
+		}
+		out = append(out, [2]string{name, val})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i][0] < out[j][0] })
+	return out
 }
 
 func (svc *Service) configView() panelConfigView {
@@ -1183,7 +1323,7 @@ func (svc *Service) configView() panelConfigView {
 		Version:                 serviceVersion,
 		Listen:                  cfg.Listen,
 		DefaultModel:            cfg.DefaultModel,
-		AccountsCount:           len(cfg.Accounts),
+		AccountsCount:           svc.accts.count(),
 		APIKeysCount:            len(cfg.APIKeys),
 		PollIntervalMS:          cfg.PollIntervalMS,
 		GenerationTimeoutS:      cfg.GenerationTimeoutS,
@@ -1202,6 +1342,7 @@ func (svc *Service) configView() panelConfigView {
 		APIKeyRateLimitRPM:      cfg.APIKeyRateLimitRPM,
 		MaxWaitingRequests:      cfg.MaxWaitingRequests,
 		DailyLoginAuto:          cfg.DailyLoginAutoEnabled(),
+		Env:                     envView(),
 		UptimeS:                 int64(time.Since(start).Seconds()),
 		StartedAt:               start.Unix(),
 	}
@@ -1326,10 +1467,10 @@ func (svc *Service) handleAdminErrors(w http.ResponseWriter, r *http.Request) {
 
 func (svc *Service) handleAdminRefreshAccounts(w http.ResponseWriter, r *http.Request) {
 	var wg sync.WaitGroup
-	for i := range svc.cfg.Accounts {
-		acc := &svc.cfg.Accounts[i]
-		if _, claimed := svc.claimPointsRefresh(acc, panelManualGap, false); claimed {
-			wg.Go(func() { svc.fetchAccountPoints(r.Context(), acc) })
+	for _, e := range svc.accts.list() {
+		acc := e.Acc
+		if _, claimed := svc.claimPointsRefresh(&acc, panelManualGap, false); claimed {
+			wg.Go(func() { svc.fetchAccountPoints(r.Context(), &acc) })
 		}
 	}
 	wg.Wait()
@@ -1338,13 +1479,7 @@ func (svc *Service) handleAdminRefreshAccounts(w http.ResponseWriter, r *http.Re
 
 func (svc *Service) handleAdminRefreshAccount(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	var target *Account
-	for i := range svc.cfg.Accounts {
-		if svc.cfg.Accounts[i].Name == name {
-			target = &svc.cfg.Accounts[i]
-			break
-		}
-	}
+	target := svc.accountByName(name)
 	if target == nil {
 		writePanelJSON(w, http.StatusNotFound, map[string]any{
 			"ok":    false,
@@ -1353,15 +1488,7 @@ func (svc *Service) handleAdminRefreshAccount(w http.ResponseWriter, r *http.Req
 		return
 	}
 	svc.refreshAccountPoints(r.Context(), target, panelManualGap)
-	var view *accountView
-	views := svc.accountViews()
-	for i := range views {
-		if views[i].Name == name {
-			view = &views[i]
-			break
-		}
-	}
-	writePanelJSON(w, http.StatusOK, map[string]any{"ok": true, "account": view})
+	writePanelJSON(w, http.StatusOK, map[string]any{"ok": true, "account": svc.accountViewByName(name)})
 }
 
 // ---- 请求日志中间件 ----

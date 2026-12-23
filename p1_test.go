@@ -288,6 +288,8 @@ func TestPanelBasicAuthProtectsManagementSurface(t *testing.T) {
 		}
 	}
 	// POST 管理端点同样受保护，且未认证时不得触发上游查询
+	// 先等上面已认证的 GET /v1/stats 触发的后台余额刷新跑完（异步 goroutine，否则计数会串到 before 之后）。
+	svc.jobs.Wait()
 	beforeRefresh := f.count("points/view/current")
 	if rec := p1Req(t, h, http.MethodPost, "/admin/accounts/refresh", "", "", ""); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("POST refresh without auth = %d, want 401", rec.Code)
@@ -446,7 +448,7 @@ func TestMaxWaitingRequestsRejectsOverflow(t *testing.T) {
 		t.Fatalf("NewService: %v", err)
 	}
 	// 占满唯一的账号槽位 → 后续请求都只能排队
-	svc.acctSem[0] <- struct{}{}
+	svc.accts.list()[0].Sem <- struct{}{}
 
 	// /v1/models 不占账号槽；用 /v1/images/generations（校验通过后会等槽位）
 	imgBody := `{"model":"seko-nb3","prompt":"a cat walking","size":"16:9"}`
@@ -514,7 +516,7 @@ func TestMaxWaitingRequestsRejectsOverflow(t *testing.T) {
 	if n := svc.acctWaiting.Load(); n != 0 {
 		t.Fatalf("waiting counter leaked: %d", n)
 	}
-	<-svc.acctSem[0]
+	<-svc.accts.list()[0].Sem
 
 	// 槽位释放后恢复正常
 	if rec := arkDo(t, svc, http.MethodGet, "/v1/models", "", "kA", nil); rec.Code != http.StatusOK {

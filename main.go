@@ -57,7 +57,7 @@ func main() {
 
 	srv := newHTTPServer(cfg, svc)
 	go func() {
-		log.Printf("seko2api %s listening on %s (accounts=%d models=%d)", serviceVersion, cfg.Listen, len(cfg.Accounts), len(Models))
+		log.Printf("seko2api %s listening on %s (accounts=%d models=%d)", serviceVersion, cfg.Listen, svc.accts.count(), len(Models))
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("listen: %v", err)
 		}

@@ -40,11 +40,13 @@ type Service struct {
 	cfg           *Config
 	sk            *Seko
 	dl            *http.Client
-	rr            atomic.Uint64
-	acctSem       []chan struct{}
 	canvasMu      sync.Mutex
 	canvasID      map[string]string
 	canvasPending map[string]chan struct{}
+	// 账号池（accounts.go）：config 账号 + 面板添加账号 + 禁用名单；轮询选号见 acctRegistry.pick。
+	accts *acctRegistry
+	// 面板可写状态（panel_state.go）：data/panel_state.json（面板账号 / 禁用名单 / 模型重定向）。
+	pstore *panelStore
 	// 视频任务（/v1/videos 自定义面的内存态任务表）：id → task；重启后丢失。
 	videoMu sync.Mutex
 	videos  map[string]*videoTask
@@ -86,11 +88,16 @@ func NewService(cfg *Config, sk *Seko) (*Service, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open ark task store: %w", err)
 	}
+	pstore, err := openPanelStore(panelStatePath(cfg.TaskStorePath))
+	if err != nil {
+		return nil, fmt.Errorf("open panel state: %w", err)
+	}
 	svc := &Service{
 		cfg:           cfg,
 		sk:            sk,
 		dl:            &http.Client{Timeout: 60 * time.Second},
-		acctSem:       make([]chan struct{}, len(cfg.Accounts)),
+		accts:         initAccounts(cfg.Accounts, pstore.snapshot(), cfg.MaxConcurrentPerAccount, log.Printf),
+		pstore:        pstore,
 		canvasID:      map[string]string{},
 		canvasPending: make(map[string]chan struct{}),
 		videos:        map[string]*videoTask{},
@@ -122,9 +129,6 @@ func NewService(cfg *Config, sk *Seko) (*Service, error) {
 			ResponseHeaderTimeout: 30 * time.Second,
 			IdleConnTimeout:       90 * time.Second,
 		}},
-	}
-	for i := range svc.acctSem {
-		svc.acctSem[i] = make(chan struct{}, cfg.MaxConcurrentPerAccount)
 	}
 	if cfg.APIKeyRateLimitRPM > 0 {
 		svc.apiLimiters = make([]*tokenBucket, len(cfg.APIKeys))
@@ -165,6 +169,18 @@ func (svc *Service) Routes() http.Handler {
 	mux.HandleFunc("POST /admin/accounts/{name}/refresh", svc.panelAuth(svc.handleAdminRefreshAccount))
 	mux.HandleFunc("POST /admin/accounts/claim-daily", svc.panelAuth(svc.handleAdminClaimDaily))
 	mux.HandleFunc("POST /admin/accounts/{name}/claim-daily", svc.panelAuth(svc.handleAdminClaimDailyAccount))
+	// 账号池运维（对齐 miora2api 面板）：添加 / 删除 / 禁用 / 启用 / 对账（见 panel_accounts.go）
+	mux.HandleFunc("POST /admin/accounts", svc.panelAuth(svc.handleAdminAddAccount))
+	mux.HandleFunc("DELETE /admin/accounts/{name}", svc.panelAuth(svc.handleAdminDeleteAccount))
+	mux.HandleFunc("POST /admin/accounts/{name}/disable", svc.panelAuth(svc.handleAdminDisableAccount))
+	mux.HandleFunc("POST /admin/accounts/{name}/enable", svc.panelAuth(svc.handleAdminEnableAccount))
+	mux.HandleFunc("POST /admin/accounts/reconcile", svc.panelAuth(svc.handleAdminReconcile))
+	// 积分流水：本地余额流水（观测留痕）+ 上游积分明细（官方流水）
+	mux.HandleFunc("GET /admin/points/history", svc.panelAuth(svc.handleAdminPointsHistory))
+	mux.HandleFunc("GET /admin/points/logs", svc.panelAuth(svc.handleAdminPointsLogs))
+	// 模型重定向
+	mux.HandleFunc("GET /admin/model-redirect", svc.panelAuth(svc.handleAdminModelRedirectGet))
+	mux.HandleFunc("PUT /admin/model-redirect", svc.panelAuth(svc.handleAdminModelRedirectPut))
 
 	return svc.withRequestLog(mux)
 }
@@ -244,9 +260,9 @@ func (svc *Service) handleModels(w http.ResponseWriter, r *http.Request) {
 }
 
 func (svc *Service) handleHealthz(w http.ResponseWriter, r *http.Request) {
-	accts := make([]map[string]any, 0, len(svc.cfg.Accounts))
-	for _, a := range svc.cfg.Accounts {
-		accts = append(accts, map[string]any{"name": a.Name, "canvas_configured": a.CanvasID != ""})
+	accts := make([]map[string]any, 0, svc.accts.count())
+	for _, e := range svc.accts.list() {
+		accts = append(accts, map[string]any{"name": e.Acc.Name, "canvas_configured": e.Acc.CanvasID != "", "disabled": e.Disabled})
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
@@ -354,6 +370,7 @@ func (svc *Service) handleImagesGenerations(w http.ResponseWriter, r *http.Reque
 	if modelName == "" {
 		modelName = svc.cfg.DefaultModel
 	}
+	modelName = svc.redirectModel(modelName)
 	model := FindModel(modelName)
 	if model == nil {
 		writeAPIError(w, &apiError{Status: http.StatusNotFound, Code: codeNotFound,
@@ -429,6 +446,10 @@ func (svc *Service) handleImagesGenerations(w http.ResponseWriter, r *http.Reque
 
 	// 账号与并发闸（排队超过 max_waiting_requests 直接 429）
 	acc, sem := svc.pickAccount()
+	if acc == nil {
+		writeAPIError(w, &apiError{Status: http.StatusServiceUnavailable, Code: codeInternal, Message: "no enabled account available"})
+		return
+	}
 	setReqAccount(r, acc.Name)
 	ctx := r.Context()
 	if acquired, limited := svc.acquireAccountSlot(ctx, sem); limited {
@@ -609,10 +630,17 @@ func modelListString() string {
 	return strings.Join(names, ", ")
 }
 
-// pickAccount 轮询选号，返回账号与其并发闸。
+// pickAccount 轮询选号（跳过禁用账号），返回账号拷贝与其并发闸；无可选账号 → (nil, nil)。
 func (svc *Service) pickAccount() (*Account, chan struct{}) {
-	idx := int((svc.rr.Add(1) - 1) % uint64(len(svc.cfg.Accounts)))
-	return &svc.cfg.Accounts[idx], svc.acctSem[idx]
+	return svc.accts.pick()
+}
+
+// redirectModel 按面板「模型重定向」规则改写请求里的模型名（无规则/无命中 → 原名，热生效）。
+func (svc *Service) redirectModel(name string) string {
+	if svc.pstore == nil || name == "" {
+		return name
+	}
+	return applyModelRedirect(name, svc.pstore.modelRedirectRules())
 }
 
 func acquireSlot(ctx context.Context, sem chan struct{}) bool {

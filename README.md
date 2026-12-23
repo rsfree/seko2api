@@ -12,6 +12,7 @@
 - **管理面板（v0.5.3）**：`GET /panel` 单文件控制台（账号池 / 生成调试 / 任务与产物 / 总览 / 用量与成本 / 错误与日志 / 模型与档位 / 运行配置），数据来自 `/v1/stats`、`/admin/config`、`/admin/logs`、`/admin/errors`（凭据脱敏；配置 `panel_auth` 后整面走 Basic Auth，见 §9）
 - **保留期清理（v0.5.7）**：终态任务与转存产物默认保留 7 天 / 上限 2000 条，过期自动清理（含孤儿产物与 `/v1/videos` 内存任务）；按 API Key 令牌桶限流（默认 600 次/分钟）；等待账号槽位超过 32 个直接 429（见 §3、§6）
 - **每日登录积分自动领取（v0.5.9）**：每天北京时间 0 点后自动为所有账号领取当日登录积分（10 分/账号，当日有效）；启动即补领、失败指数退避重试，面板可看状态/手动领取（见 §2.8）
+- **管理面板对齐 miora2api（v0.5.10）**：账号池搜索 / 筛选 / 排序 / 告警条、一键对账、行内启停 / 删除、手动添加账号（先向上游探活，落 `data/panel_state.json`）；模型重定向（from → to，`*` 通配，热生效，见 §2.9）；用量页新增余额流水（观测留痕）与积分流水（上游官方积分明细）
 - 未支持的能力（图生图 `image`/`mask`、水印、视频参考图、付费分辨率…）**显式 400**，不静默丢参数
 
 > 本项目与商汤科技无关，非官方、未获授权，仅用于本人授权账号的协议互操作与个人学习。
@@ -304,6 +305,20 @@ GET  /guodong-api/guodong-point-fusion/v1/points/tasks/check?taskType=login → 
 - **面板**：账号池每行显示「每日签到 今日已领 / 待领取 / 领取失败」；`POST /admin/accounts/claim-daily`（全部）与 `POST /admin/accounts/{name}/claim-daily`（单个）可手动触发（已领跳过、失败不等退避）。`/v1/stats` 的账号对象带 `daily_login_today / daily_login_date / daily_login_at / daily_login_result / daily_login_error`。
 - **关闭**：`"daily_login_auto": false` 或 `SEKO2API_DAILY_LOGIN_AUTO=0`。
 
+### 2.9 模型重定向（v0.5.10）
+
+对齐 miora2api `model_redirect`：请求里的 `model` 先按有序规则表改写，再走原有模型解析 / 别名匹配。
+
+- 规则 `[{from, to}]`，**有序、首条命中**；`from` 精确或通配（`*` 匹配任意长度，`*` 兜底放最后）；`to` 必须是具体模型名（`seko-nb3` / `seko-video-2.0` 或其别名），不能含 `*`。
+- 归一化：去空白、丢弃空值 / `to` 含 `*` / `from==to`（大小写不敏感）的无操作规则；同 `from` 先到先得；上限 500 条。
+- 生效面：`POST /v1/images/generations`、`POST /v1/videos`、`POST /api/v3/contents/generations/tasks`（方舟面在 `parseArkCreate` 之前改写请求体 `model`，方舟错误仍为原生信封）。
+- 存放：`data/panel_state.json` 的 `model_redirect`；**每次请求现读，修改即时生效**（无需重启）。
+- 管理：面板「模型与档位 → 模型重定向」卡片，或 `GET / PUT /admin/model-redirect`（PUT 整表替换，校验不过 400 且不生效）。
+
+```json
+{"redirect":[{"from":"my-banana","to":"seko-nb3"},{"from":"my-video-*","to":"seko-video-2.0"},{"from":"*","to":"seko-nb3"}]}
+```
+
 ---
 
 ## 3. 配置
@@ -362,7 +377,8 @@ GET  /guodong-api/guodong-point-fusion/v1/points/tasks/check?taskType=login → 
 `SEKO2API_TASK_RETENTION_DAYS`、`SEKO2API_TASK_MAX_COUNT`、`SEKO2API_PANEL_AUTH`、`SEKO2API_API_KEY_RATE_LIMIT_RPM`、`SEKO2API_MAX_WAITING_REQUESTS`、
 `SEKO2API_DAILY_LOGIN_AUTO`（`1`/`0`，默认 `1`）。
 
-多账号：`accounts[]` 里加多项即可，按轮询选号（每账号独立并发闸）。
+多账号：`accounts[]` 里加多项即可，按轮询选号（每账号独立并发闸；被面板禁用的账号跳过）。
+面板运行期产生的可写状态（面板添加的账号、禁用名单、模型重定向规则）落在 `data/panel_state.json`（与 `task_store_path` 同目录，0600，原子写），不修改本文件（容器内 `conf/` 是只读挂载）。
 
 ---
 
@@ -425,7 +441,9 @@ go test ./...     # ~4s：图片 size/别名/积分表/多图终态 + 真实加�
 | 方舟面 · 记录清理 | ✅ v0.5.7：`task_retention_days`（默认 7）/ `task_max_count`（默认 2000）后台清扫（启动一次 + 每 10 分钟）；只删终态任务，不删仍需查询的进行中任务 |
 | 限流 / 排队上限 | ✅ v0.5.7：按 API Key 令牌桶（默认 600 次/分钟）+ 等待账号槽位上限（默认 32）→ 429 + `Retry-After`；nginx 另有按 IP 的 600r/m |
 | 面板鉴权 | ✅ v0.5.7：`panel_auth`（Basic Auth）保护 `/panel`、`/`、`/v1/stats`、`/admin/*`；线上已开启 |
-| 多账号 / 积分轮换 / 管理面板 | 多账号轮询已支持；管理面板 `https://seko.1task.cn/panel`（v0.5.3，凭据脱敏，8 个视图；v0.5.7 起线上走 Basic Auth 登录） |
+| 多账号 / 积分轮换 / 管理面板 | 多账号轮询已支持；管理面板 `https://seko.1task.cn/panel`（v0.5.3，凭据脱敏，8 个视图；v0.5.7 起线上走 Basic Auth 登录；v0.5.10 对齐 miora2api：搜索/筛选/排序、对账、添加/禁用/启用/删除账号、模型重定向、余额流水、积分流水） |
+| 模型重定向 | ✅ v0.5.10：`from → to` 有序规则（`*` 通配），落 `data/panel_state.json`，三个协议面热生效（见 §2.9） |
+| 积分流水 | ✅ v0.5.10：上游官方积分明细 `GET /points/view/logs`（面板「用量与成本」按账号查看）+ 本地余额流水（每次观测到余额变化留痕，内存环 300 条） |
 | 每日登录积分 | ✅ v0.5.9：每天北京时间 0 点后自动领（`daily.go`；启动即扫 + 每 30s；失败 1m→30m 退避；面板显示状态并可手动领取）；积分自动对账（余额与消耗流水核对）仍未做 |
 | 促销到期 | `promoEndAt = 2026-12-22 23:59:59 (+08)`，过期后 `PointsFor` 自动回原价（1K=4/2K=5/4K=10），`usage.points` 以上游 `deductPoints` 为准 |
 | 部署 | 已上线 `ai-prod`（`154.40.45.22`，容器回环 `127.0.0.1:39087`）：**https://seko.1task.cn** · 面板 **https://seko.1task.cn/panel**（宝塔 nginx + Let's Encrypt，部署声明见 `deploy/ai-prod/`） |
@@ -445,8 +463,12 @@ ark_protocol.go  方舟协议纯转换层：请求校验 / 弱校验后缀剥离
 ark_store.go     方舟任务文件库（原子写、跨实例可读）+ API Key 指纹（HMAC）
 ark_api.go       方舟面 HTTP handler + dry-run + 回调推送（SSRF 守卫）+ 后台协调器
 artifact.go      产物转存：抓上游 mp4、校验、原子落盘、签名 capability URL 下载端点
-panel.go       管理面板后端：/panel 页面 + /v1/stats、/admin/* 只读数据端点 + 请求日志中间件 + 积分缓存
+panel.go       管理面板后端：/panel 页面 + /v1/stats、/admin/* 数据端点 + 请求日志中间件 + 积分缓存 + 余额流水
 panel.html     管理面板前端（单文件，go:embed；零外部依赖）
+accounts.go    账号注册表：config 账号 + 面板账号 + 禁用名单（写时复制、可并发读写），轮询选号跳过禁用
+panel_state.go 面板可写状态 data/panel_state.json（面板账号 / 禁用名单 / 模型重定向；0600 原子写）+ 模型重定向归一化/匹配
+panel_accounts.go 账号运维 / 对账 / 积分流水 / 模型重定向的 /admin/* handler（添加/删除/禁用/启用/对账/流水/重定向）
+panel_accounts_test.go 上述能力的零计费测试（注册表 / 重定向 / 增删启停 / 对账 / 流水 / 持久化 / 鉴权）
 daily.go       每日登录积分自动领取：北京时间自然日状态机 + 后台扫描/退避 + /admin/accounts/*/claim-daily
 daily_test.go  每日登录积分零计费测试（领取/幂等/退避/跨零点/循环/管理端点/鉴权/配置开关）
 panel_test.go  面板零计费测试（路由 / 脱敏 / 聚合 / 日志中间件 / 刷新节流）
@@ -488,17 +510,18 @@ docs/ark-protocol.md                      方舟协议面：映射 / 降级矩�
 
 **https://seko.1task.cn/panel**（本地：`http://127.0.0.1:8790/panel`；`/` 与 `/panel/` 307 到 `/panel`）。
 参照 miora2api 控制台的结构与视觉：左侧 8 个视图，冷石墨深色 / 可切浅色，30s 轮询（页面不可见时跳过）。
+v0.5.10 起对齐 miora2api 面板的账号运维 / 积分流水 / 模型重定向能力（见下表与端点）。
 
 | 分组 | 视图 | 内容 |
 |---|---|---|
-| 运营 | 账号池 `#accounts` | 账号（user_id / clientid 掩码、JWT 昵称与长度）、画布配置、积分余额（缓存 60s、点击刷新）、每日签到状态（今日已领/待领取/失败，可「领取今日积分」）、并发占用、异常提示条 |
+| 运营 | 账号池 `#accounts` | 7 张统计卡（账号总数 / 可用 / 已禁用 / 可用积分 / 已用积分 / 今日签到 已领·启用中 / 并发）；告警条 pills（签到失败 / 余额查询失败 / 未配置画布 / 今日待领取 / 已禁用）；工具栏：搜索（名称·uid·昵称·画布·错误）+ 筛选 chips（全部/可用/今日已领/待领取/异常/已禁用）+ 排序（异常优先/积分高低/今日未领在前/账号名）；表格：账号（uid·JWT 昵称·token 长度·cid 掩码、面板账号带「面板」标签）、状态、积分余额+同步标签+每日签到、画布、并发、行内操作（查余额 / 领积分 / 禁用·启用 / 删除仅面板账号）；表头「对账」（= 领今日积分 + 刷新全部余额）、「刷新余额」；顶栏「添加账号」弹窗（手动导入，先向上游探活） |
 | 运营 | 生成调试 `#generate` | 浏览器**直接带 API Key** 调 `/v1/images/generations`（同步；可选参考图：文件多选 → data URL 或粘贴 URL，走图生图 / 多图生图）或 `/v1/videos`（异步：提交 → 查询 → 下载），展示请求与响应；密钥只存本浏览器（可选 localStorage），不经过面板接口 |
 | 运营 | 任务与产物 `#tasks` | 方舟协议面（持久化）+ `/v1/videos`（内存）最近 100 条任务、积分（实扣/预估）、详情弹窗；转存视频与本次进程内生图产物画廊 |
 | 观测 | 总览 `#overview` | 积分合计、任务状态、按模型用量、系统状态（版本、运行时长、配置摘要、促销窗口） |
-| 观测 | 用量与成本 `#usage` | 实扣/预估积分、图片生成次数、估算 token；成本矩阵（来源 × 模型 × 档位）、同步生图记录、计费口径说明 |
+| 观测 | 用量与成本 `#usage` | 实扣/预估积分、图片生成次数、估算 token；成本矩阵（来源 × 模型 × 档位）、同步生图记录、**余额流水**（每次观测到余额变化留痕：init/refresh/claim + 入账/消耗汇总）、**积分流水**（上游官方积分明细，按账号选择、按需查询，不进 30s 轮询）、计费口径说明 |
 | 观测 | 错误与日志 `#errors` | 成功率、按业务码 / HTTP 状态 / 端点聚合、请求日志（最近 200 条展示，内存环 500 条，可过滤） |
-| 配置 | 模型与档位 `#models` | `seko-nb3` 档位促销/原价、`seko-video-2.0` 档位单价与会员要求、促销窗口 |
-| 配置 | 运行配置 `#config` | 只读运行配置快照（`/admin/config`）、面板数据端点、接口端点速查、运行备忘 |
+| 配置 | 模型与档位 `#models` | **模型重定向**（from → to 规则表：添加 / 删除，即改即生效）、`seko-nb3` 档位促销/原价、`seko-video-2.0` 档位单价与会员要求、促销窗口 |
+| 配置 | 运行配置 `#config` | 只读运行配置快照（`/admin/config`）、**环境变量**（`SEKO2API_*`，疑似凭据的值隐藏）、面板数据端点、接口端点速查、运行备忘 |
 
 数据端点（只读，不要求 API Key；配置 `panel_auth` 后与 `/panel` 一样需要 Basic Auth 登录）：
 
@@ -512,6 +535,16 @@ docs/ark-protocol.md                      方舟协议面：映射 / 降级矩�
 | `POST /admin/accounts/{name}/refresh` | 刷新单个账号余额 |
 | `POST /admin/accounts/claim-daily` | 立即领取全部账号的今日登录积分（v0.5.9；已领跳过、失败不等退避；返回最新账号视图） |
 | `POST /admin/accounts/{name}/claim-daily` | 立即领取单个账号的今日登录积分（返回该账号视图） |
+| `POST /admin/accounts` | 添加账号（v0.5.10）：`{name?, token, user_id, clientid, canvas_id?}`；先向上游读一次余额探活（失败 400 不落盘），JWT `userId` 与 `user_id` 不一致拒绝，`canvas_id` 留空自动发现第一条画布；入池 + 落 `data/panel_state.json` |
+| `DELETE /admin/accounts/{name}` | 删除面板添加的账号（config 账号返回 400「只能禁用」） |
+| `POST /admin/accounts/{name}/disable` · `/enable` | 禁用 / 启用账号：禁用 = 不参与轮询选号、不自动领登录积分（全部禁用时三个创建入口 503 `no enabled account available`）；余额查询/面板展示仍可看 |
+| `POST /admin/accounts/reconcile` | 对账：对启用账号「领今日积分 + 刷新全部余额」，返回 `summary{claimed, already, failed}` 与最新账号视图 |
+| `GET /admin/points/history` | 余额流水：`{events, summary{gained, spent, events, changes}}`（新→旧；内存环 300 条，重启清空） |
+| `GET /admin/points/logs?account=&limit=` | 积分流水：上游 `GET /points/view/logs`（默认第一账号、50 条，上限 100）；上游错误 502 不回显地址 |
+| `GET /admin/model-redirect` | 模型重定向规则 `{redirect, targets}` |
+| `PUT /admin/model-redirect` | 整表替换 `{redirect:[{from,to}]}`（归一化 + `to` 必须是已知模型，校验失败 400 不生效；即时生效） |
+
+`accounts[]` 视图（`/v1/stats`）在 v0.5.9 的每日签到字段之外新增：`source`（`config` | `panel`）、`disabled`、`usable`（启用且无余额/签到错误）；`/healthz` 账号项新增 `disabled`；`/admin/config` 新增 `daily_login_auto` 与 `env`（`SEKO2API_*` 环境变量，疑似凭据的值显示「已设置（隐藏）」）。
 
 设计约束（对抗审查要点）：
 
@@ -519,6 +552,7 @@ docs/ark-protocol.md                      方舟协议面：映射 / 降级矩�
 - **面板鉴权（v0.5.7）**：设置 `panel_auth: "user:pass"`（或 `SEKO2API_PANEL_AUTH`）后，`/panel`、`/`、`/v1/stats`、`/admin/*` 全部要求 HTTP Basic Auth
   （401 + `WWW-Authenticate: Basic`；用户名/密码常数时间比较）。未设置则不鉴权（本地开发默认）。
   面板含任务 Prompt、产物下载 URL（含 `/files/{id}/{sig}` 签名）、请求日志，**公网部署必须设置 `panel_auth`**（线上 ai-prod 已开启，凭据在 `/opt/seko2api/.env`）。
+- **面板可写面（v0.5.10）**：添加/删除/禁用/启用账号、对账、模型重定向只写 `data/panel_state.json`（0600、临时文件 + fsync + rename 原子写；文件损坏时启动报 `open panel state` 明确失败，不静默丢账号）；**不修改 config.json**（容器内是只读挂载）。面板添加的账号与 config 账号同名时 config 优先。
 - **匿名访问者无法借面板扣积分**：服务端不提供生成写端点；生成调试由浏览器带 API Key 直连 `/v1/*`。
   面板侧唯一会调上游写接口的是「领取今日登录积分」（`claim-daily`，固定 `taskType=login`，幂等、只领不花），
   且与其余 `/admin/*` 一样受 `panel_auth` 保护（未配置时本地/open 面板可被刷该请求，但只会重复得到「已领」，无消耗）；
@@ -527,4 +561,4 @@ docs/ark-protocol.md                      方舟协议面：映射 / 降级矩�
   面板自身、`/admin/*`、`/v1/stats`、`/healthz` 不记录。
 - **XSS**：前端所有动态文本（Prompt、错误、账号名、日志备注）经 `esc()` 转义后写入；URL 只允许 `http(s)://` 或站内 `/` 路径；
   页面带严格 CSP（`default-src 'none'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' https: data:; media-src 'self' https:`）。
-- 请求日志（500 条）、同步生图记录（100 条）、`/v1/videos` 内存任务重启清空；方舟任务与积分缓存同进程生命周期。
+- 请求日志（500 条）、同步生图记录（100 条）、余额流水（300 条）、`/v1/videos` 内存任务重启清空；方舟任务与积分缓存同进程生命周期；面板账号 / 禁用名单 / 模型重定向持久化在 `data/panel_state.json`（重启恢复）。

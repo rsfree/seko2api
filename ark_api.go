@@ -103,7 +103,8 @@ func (svc *Service) handleArkCreate(w http.ResponseWriter, r *http.Request, keyF
 		writeArkError(w, arkBadRequest("", "failed to read request body"))
 		return
 	}
-	plan, aerr := parseArkCreate(body)
+	// 模型重定向（面板「模型重定向」规则，热生效）：先改写请求体里的 model，再走完整校验。
+	plan, aerr := parseArkCreate(svc.rewriteArkModelBody(body))
 	if aerr != nil {
 		writeArkError(w, aerr)
 		return
@@ -132,6 +133,10 @@ func (svc *Service) handleArkCreate(w http.ResponseWriter, r *http.Request, keyF
 	}
 
 	acc, sem := svc.pickAccount()
+	if acc == nil {
+		writeArkError(w, &arkError{Status: http.StatusServiceUnavailable, Code: "InternalServiceError", Type: "InternalServerError", Message: "no enabled account available"})
+		return
+	}
 	setReqAccount(r, acc.Name)
 	ctx := r.Context()
 	if acquired, limited := svc.acquireAccountSlot(ctx, sem); limited {
@@ -766,4 +771,39 @@ func arkIsPublicIP(ip net.IP) bool {
 		}
 	}
 	return true
+}
+
+// rewriteArkModelBody 按面板「模型重定向」规则改写方舟创建请求体里的 model 字段。
+// 未命中规则 / 无规则 / 请求体不是 JSON 对象 → 原样返回（让 parseArkCreate 报它自己的错）。
+func (svc *Service) rewriteArkModelBody(body []byte) []byte {
+	if svc.pstore == nil {
+		return body
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(body, &m); err != nil {
+		return body
+	}
+	rawModel, ok := m["model"]
+	if !ok {
+		return body
+	}
+	var name string
+	if err := json.Unmarshal(rawModel, &name); err != nil {
+		return body
+	}
+	trimmed := strings.TrimSpace(name)
+	redirected := svc.redirectModel(trimmed)
+	if redirected == trimmed || redirected == "" {
+		return body
+	}
+	nb, err := json.Marshal(redirected)
+	if err != nil {
+		return body
+	}
+	m["model"] = nb
+	out, err := json.Marshal(m)
+	if err != nil {
+		return body
+	}
+	return out
 }

@@ -87,12 +87,16 @@ func (svc *Service) dailyLoginLoop(ctx context.Context) {
 	}
 }
 
-// dailyLoginSweepOnce 并发检查全部账号并领取当日登录积分；manual=true 跳过失败退避（面板手动触发）。
+// dailyLoginSweepOnce 并发检查全部启用账号并领取当日登录积分；manual=true 跳过失败退避（面板手动触发）。
+// 禁用账号不领取（面板仍显示其状态）。
 func (svc *Service) dailyLoginSweepOnce(ctx context.Context, manual bool) {
 	var wg sync.WaitGroup
-	for i := range svc.cfg.Accounts {
-		acc := &svc.cfg.Accounts[i]
-		wg.Go(func() { svc.claimDailyLogin(ctx, acc, manual) })
+	for _, e := range svc.accts.list() {
+		if e.Disabled {
+			continue
+		}
+		acc := e.Acc
+		wg.Go(func() { svc.claimDailyLogin(ctx, &acc, manual) })
 	}
 	wg.Wait()
 }
@@ -191,12 +195,11 @@ func (svc *Service) dailyLoginSnapshot(name string) dailyClaimState {
 	return dailyClaimState{}
 }
 
-// accountByName 按名称查账号（找不到返回 nil）。
+// accountByName 按名称查账号（含禁用账号；找不到返回 nil）。
 func (svc *Service) accountByName(name string) *Account {
-	for i := range svc.cfg.Accounts {
-		if svc.cfg.Accounts[i].Name == name {
-			return &svc.cfg.Accounts[i]
-		}
+	if e := svc.accts.byName(name); e != nil {
+		acc := e.Acc
+		return &acc
 	}
 	return nil
 }

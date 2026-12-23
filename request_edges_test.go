@@ -89,7 +89,7 @@ func TestCanceledCreateReleasesSlot(t *testing.T) {
 	})
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	sem := svc.acctSem[0]
+	sem := svc.accts.list()[0].Sem
 	handler := svc.Routes()
 	for _, busy := range []bool{false, true} {
 		if busy {
@@ -330,6 +330,22 @@ func TestDuplicateAccountNames(t *testing.T) {
 	}
 }
 
+// testUpdateAccount 原地修改账号注册表里某账号的字段（模拟 config 账号被改；注册表是写时复制，测试直接改条目）。
+func testUpdateAccount(t *testing.T, svc *Service, name string, fn func(*Account)) {
+	t.Helper()
+	svc.accts.mu.Lock()
+	defer svc.accts.mu.Unlock()
+	for i, e := range svc.accts.entries {
+		if e.Acc.Name == name {
+			cp := *e
+			fn(&cp.Acc)
+			svc.accts.entries[i] = &cp
+			return
+		}
+	}
+	t.Fatalf("account %q not in registry", name)
+}
+
 func TestTaskAccountNameReuse(t *testing.T) {
 	f := newFakeSeko(t)
 	svc := newPanelSvc(t, f)
@@ -346,7 +362,7 @@ func TestTaskAccountNameReuse(t *testing.T) {
 	if userID == "" || task.AccountUserID != userID || svc.videoTaskByID(vid).AccountUserID != userID {
 		t.Fatal("new task missing account identity")
 	}
-	svc.cfg.Accounts[0].UserID = "another-user"
+	testUpdateAccount(t, svc, "main", func(a *Account) { a.UserID = "another-user" })
 	get := func(path string) *httptest.ResponseRecorder {
 		return arkDo(t, svc, "GET", path, "", panelTestKeyA, nil)
 	}
@@ -363,7 +379,7 @@ func TestTaskAccountNameReuse(t *testing.T) {
 	if rec.Code != 200 || f.count("/detail") != 1 {
 		t.Fatal("legacy account binding no longer works")
 	}
-	svc.cfg.Accounts[0].UserID = userID
+	testUpdateAccount(t, svc, "main", func(a *Account) { a.UserID = userID })
 	rec = get("/api/v3/contents/generations/tasks/" + id)
 	if rec.Code != 200 || strings.Contains(rec.Body.String(), userID) || strings.Contains(rec.Body.String(), "account_user_id") {
 		t.Fatal("original account rejected or identity exposed")
@@ -374,7 +390,7 @@ func TestRemovedAccountDoesNotFallBack(t *testing.T) {
 	f := newFakeSeko(t)
 	svc := newPanelSvc(t, f)
 	id := arkCreateOK(t, svc, panelTestKeyA, "")
-	svc.cfg.Accounts[0].Name = "replacement"
+	testUpdateAccount(t, svc, "main", func(a *Account) { a.Name = "replacement" })
 	rec := arkDo(t, svc, "GET", "/api/v3/contents/generations/tasks/"+id, "", panelTestKeyA, nil)
 	cur, _ := svc.ark.Get(id)
 	if rec.Code != 500 || f.count("/detail") != 0 || cur.Status != arkStatusRunning {

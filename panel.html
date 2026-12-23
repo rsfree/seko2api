@@ -90,6 +90,10 @@ button.primary { background:var(--accent-solid); border-color:var(--accent-solid
 button.primary:hover:not(:disabled) { filter:brightness(1.08); }
 button.ghost { background:transparent; }
 button.xs { padding:3.5px 9px; font-size:12.5px; border-radius:6px; white-space:nowrap; }
+button.danger { color:var(--bad); }
+button.danger:hover:not(:disabled) { border-color:var(--bad); }
+.sel-note { display:inline-flex; align-items:center; gap:6px; font-size:12px; color:var(--ink-3); white-space:nowrap; }
+select.sort { flex:none; width:auto; padding:4px 8px; font-size:12.5px; border-radius:6px; }
 button.icon { padding:7px 9px; }
 input, select, textarea {
   font:inherit; color:var(--ink); background:var(--surface-2);
@@ -126,6 +130,12 @@ label.fld > .lb { display:block; font-size:12.5px; color:var(--ink-2); margin-bo
 #alertBar.sev-bad { box-shadow:inset 3px 0 var(--bad); }
 #alertBar .pill { font:600 11.5px var(--mono); padding:2px 8px; border-radius:999px; background:var(--warn-soft); color:var(--warn); }
 #alertBar .pill.bad { background:var(--bad-soft); color:var(--bad); }
+#alertBar .pill.mute { background:var(--surface-2); color:var(--ink-3); }
+#alertBar .pill.ok { background:var(--ok-soft); color:var(--ok); }
+#alertBar .pulse { width:7px; height:7px; border-radius:50%; background:var(--warn); flex:none; }
+#alertBar .pulse.bad { background:var(--bad); }
+#alertBar .pulse.warn { background:var(--warn); }
+#alertBar #alertChips { display:inline-flex; gap:6px; flex-wrap:wrap; }
 
 /* ── 面板 ─────────────────────────────────────────────── */
 .box { background:var(--surface); border:1px solid var(--line); border-radius:10px; box-shadow:var(--shadow); margin-bottom:18px; overflow:hidden; }
@@ -160,9 +170,11 @@ table.acc .mark { width:3px; min-width:3px; padding:0; }
 table.acc .mark i { display:block; width:3px; height:100%; min-height:34px; background:transparent; }
 table.acc tbody tr.cool .mark i { background:var(--warn); }
 table.acc tbody tr.off .mark i { background:var(--bad); }
+table.acc tbody tr.dis { opacity:.55; }
+table.acc tbody tr.dis:hover { opacity:1; }
 table.acc .c-acts { width:1px; white-space:nowrap; text-align:right; }
-table.acc td.acts { white-space:nowrap; text-align:right; }
-table.acc td.acts button { padding:3.5px 7px; font-size:12px; }
+table.acc td.acts { white-space:normal; text-align:right; min-width:96px; }
+table.acc td.acts button { padding:3.5px 7px; font-size:12px; margin:1px 0 1px 4px; }
 .who .nm { font-weight:550; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:220px; }
 .who .id { font-family:var(--mono); font-size:11px; color:var(--ink-3); margin-top:1px; }
 .cred .n { font-family:var(--mono); font-variant-numeric:tabular-nums; font-size:13px; white-space:nowrap; }
@@ -311,39 +323,68 @@ ul.notes code { font-size:11.5px; background:var(--surface-2); padding:1px 5px; 
       <span class="sep">/</span>
       <span class="meta" id="subMeta">-</span>
       <div class="grow"></div>
-      <span class="note" id="updNote"></span>
       <button class="icon ghost" id="btnTheme" title="切换明暗主题" aria-label="切换明暗主题">
         <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" aria-hidden="true"><path d="M13.2 9.6A5.6 5.6 0 0 1 6.4 2.8a5.6 5.6 0 1 0 6.8 6.8z"/></svg>
       </button>
-      <button id="btnRefresh">刷新</button>
+      <button id="btnRefresh" type="button">刷新</button>
+      <button class="primary" id="btnAdd" type="button">添加账号</button>
     </div>
 
     <!-- ═════════════ 账号池 ═════════════ -->
     <section class="view" id="view-accounts">
       <div class="stats">
         <div class="stat"><div class="v" id="aTotal">-</div><div class="k">账号总数</div></div>
-        <div class="stat good"><div class="v" id="aCanvas">-</div><div class="k">画布就绪</div></div>
+        <div class="stat good"><div class="v" id="aUsable">-</div><div class="k">可用</div></div>
+        <div class="stat"><div class="v" id="aDisabled">-</div><div class="k">已禁用</div></div>
         <div class="stat"><div class="v" id="aPoints">-</div><div class="k">可用积分合计</div></div>
         <div class="stat"><div class="v" id="aUsed">-</div><div class="k">已用积分合计</div></div>
+        <div class="stat"><div class="v" id="aDaily">-</div><div class="k">今日签到（已领 / 启用中）</div></div>
         <div class="stat"><div class="v" id="aSlots">-</div><div class="k">并发占用 / 上限</div></div>
-        <div class="stat bad"><div class="v" id="aErrors">-</div><div class="k">留存失败请求</div></div>
       </div>
-      <div id="alertBar" hidden></div>
+      <div id="alertBar" hidden>
+        <span class="pulse warn" id="alertDot"></span>
+        <span id="alertText"></span>
+        <span id="alertChips"></span>
+      </div>
       <div class="box">
         <header>
-          <h3>账号池 <span class="hint">strict round-robin 轮询选号 · 色条 = 异常指示灯</span></h3>
+          <h3>账号池 <span class="hint">strict round-robin 轮询选号（跳过已禁用）· 色条 = 异常指示灯</span></h3>
           <span class="grow"></span>
           <span class="note" id="accNote"></span>
-          <button class="xs" id="btnClaimDaily" title="立即为所有账号领取今日登录积分（已领的自动跳过；等价于每天北京时间 0 点后的自动领取）">领取今日积分</button>
-          <button class="xs" id="btnRefreshCredits" title="向上游逐个查询账号积分余额（服务端有节流）">刷新全部余额</button>
+          <button class="xs" id="btnReconcile" type="button" title="对账：领今日积分 + 刷新全部余额（已领自动跳过；失败不等退避立即重试）">对账</button>
+          <button class="xs" id="btnRefreshCredits" type="button" title="向上游逐个查询账号积分余额（服务端有节流）">刷新余额</button>
         </header>
+        <div class="toolbar">
+          <div class="search">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.4"/><path d="M10.4 10.4L14 14"/></svg>
+            <input id="accQ" type="search" placeholder="搜索账号 / uid / 昵称 / 画布 / 错误…" autocomplete="off" aria-label="搜索账号">
+          </div>
+          <div class="chips" id="accChips">
+            <button class="chip on" data-chip="all" type="button">全部</button>
+            <button class="chip" data-chip="usable" type="button">可用</button>
+            <button class="chip" data-chip="claimed" type="button">今日已领</button>
+            <button class="chip" data-chip="pending" type="button">待领取</button>
+            <button class="chip" data-chip="issues" type="button">异常</button>
+            <button class="chip" data-chip="disabled" type="button">已禁用</button>
+          </div>
+          <span class="grow"></span>
+          <label class="sel-note">排序
+            <select id="accSort" class="sort" aria-label="账号排序">
+              <option value="default">异常优先</option>
+              <option value="points_desc">积分高 → 低</option>
+              <option value="points_asc">积分低 → 高</option>
+              <option value="daily">今日未领在前</option>
+              <option value="name">账号名</option>
+            </select>
+          </label>
+        </div>
         <div class="tbl-wrap">
           <table class="acc">
             <thead><tr>
               <th class="mark" aria-label="状态"></th>
-              <th>账号</th><th>状态</th><th>积分余额 / 已用</th><th>画布</th><th>Token</th><th>并发</th><th class="c-acts">操作</th>
+              <th>账号</th><th>状态</th><th>积分余额 / 已用</th><th>画布</th><th>并发</th><th class="c-acts">操作</th>
             </tr></thead>
-            <tbody id="accBody"><tr><td colspan="8"><div class="empty">加载中…</div></td></tr></tbody>
+            <tbody id="accBody"><tr><td colspan="7"><div class="empty">加载中…</div></td></tr></tbody>
           </table>
         </div>
       </div>
@@ -530,6 +571,32 @@ ul.notes code { font-size:11.5px; background:var(--surface-2); padding:1px 5px; 
         </div>
       </div>
       <div class="box">
+        <header><h3>余额流水 <span class="hint">每次观测到余额变化留痕（刷新余额 / 签到回查 / 对账）· 进程内存最近 300 条</span></h3><span class="grow"></span><span class="note" id="histNote"></span></header>
+        <div class="tbl-wrap">
+          <table class="acc">
+            <thead><tr><th>时间</th><th>账号</th><th>变化</th><th>delta</th><th>来源</th><th>备注</th></tr></thead>
+            <tbody id="histBody"><tr><td colspan="6"><div class="empty">加载中…</div></td></tr></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="box">
+        <header>
+          <h3>积分流水 <span class="hint">上游官方积分明细（GET /points/view/logs，最近 50 条）</span></h3>
+          <span class="grow"></span>
+          <span class="note" id="plNote"></span>
+          <label class="sel-note">账号
+            <select id="plAccount" class="sort" aria-label="积分流水账号"></select>
+          </label>
+          <button class="xs" id="plRefresh" type="button" title="重新向上游查询积分明细">刷新</button>
+        </header>
+        <div class="tbl-wrap">
+          <table class="acc">
+            <thead><tr><th>时间</th><th>方向</th><th>来源</th><th>积分</th><th>备注</th></tr></thead>
+            <tbody id="plBody"><tr><td colspan="5"><div class="empty">加载中…</div></td></tr></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="box">
         <header><h3>计费口径备忘</h3></header>
         <div class="pad">
           <ul class="notes">
@@ -581,6 +648,27 @@ ul.notes code { font-size:11.5px; background:var(--surface-2); padding:1px 5px; 
 
     <!-- ═════════════ 模型与档位 ═════════════ -->
     <section class="view" id="view-models" hidden>
+      <div class="box">
+        <header>
+          <h3>模型重定向 <span class="hint">请求里的 model 先按此表改写；有序，首条命中</span></h3>
+          <span class="grow"></span>
+          <span class="note" id="mrNote"></span>
+        </header>
+        <div class="pad">
+          <div class="inline" style="flex-wrap:wrap;margin-bottom:10px">
+            <input id="mrFrom" placeholder="请求模型名或通配（如 my-banana / gpt-* / *）" style="flex:1;min-width:200px" autocomplete="off" aria-label="请求模型名">
+            <span class="note" style="flex:none">→</span>
+            <input id="mrTo" placeholder="目标模型（seko-nb3 / seko-video-2.0 或别名）" style="flex:1;min-width:200px" autocomplete="off" aria-label="目标模型名">
+            <button class="primary xs" id="mrAdd" type="button">添加规则</button>
+          </div>
+          <div id="mrList"></div>
+          <div class="note" style="margin-top:8px">
+            示例：<code>my-banana</code> → <code>seko-nb3</code>；<code>my-video-*</code> → <code>seko-video-2.0</code>；<code>*</code> → <code>seko-nb3</code>（兜底放最后）。
+            <code>from</code> 支持 <code>*</code> 通配；<code>to</code> 必须是已知模型（<span id="mrTargets">seko-nb3 / seko-video-2.0</span>）；同 <code>from</code> 先到先得。
+            修改即时生效（无需重启），作用于 <code>/v1/images/generations</code>、<code>/v1/videos</code> 与方舟协议面。
+          </div>
+        </div>
+      </div>
       <div id="modelImgBox"></div>
       <div id="modelVidBox"></div>
       <div class="box">
@@ -610,6 +698,13 @@ ul.notes code { font-size:11.5px; background:var(--surface-2); padding:1px 5px; 
               <tr><td>POST <code>/admin/accounts/{name}/refresh</code></td><td>刷新单个账号积分余额</td></tr>
               <tr><td>POST <code>/admin/accounts/claim-daily</code></td><td>立即领取全部账号的今日登录积分（已领跳过）</td></tr>
               <tr><td>POST <code>/admin/accounts/{name}/claim-daily</code></td><td>立即领取单个账号的今日登录积分</td></tr>
+              <tr><td>POST <code>/admin/accounts/reconcile</code></td><td>对账：领今日积分 + 刷新全部余额</td></tr>
+              <tr><td>POST <code>/admin/accounts</code></td><td>添加账号（手动导入，先向上游探活）</td></tr>
+              <tr><td>DELETE <code>/admin/accounts/{name}</code></td><td>删除面板添加的账号（config 账号只能禁用）</td></tr>
+              <tr><td>POST <code>/admin/accounts/{name}/disable</code> · <code>/enable</code></td><td>禁用 / 启用账号（禁用 = 不参与选号、不自动领积分）</td></tr>
+              <tr><td>GET <code>/admin/points/history</code></td><td>余额流水（本服务观测留痕，内存环 300 条）</td></tr>
+              <tr><td>GET <code>/admin/points/logs?account=</code></td><td>积分流水（上游官方积分明细）</td></tr>
+              <tr><td>GET / PUT <code>/admin/model-redirect</code></td><td>模型重定向规则（PUT 整表替换，归一化 + 校验后即时生效）</td></tr>
             </table>
           </div>
         </div>
@@ -635,6 +730,11 @@ GET  /files/{id}/{sig}/video.mp4   转存产物（能力 URL，路径签名即�
           </div>
         </div>
         <div class="box">
+          <header><h3>环境变量 <span class="hint">SEKO2API_*（疑似凭据的值只显示「已设置（隐藏）」）</span></h3></header>
+          <div class="pad"><table class="kv plain" id="cfgEnv"></table></div>
+        </div>
+      </div>
+      <div class="box">
           <header><h3>运行与计费备忘</h3></header>
           <div class="pad">
             <ul class="notes">
@@ -649,7 +749,6 @@ GET  /files/{id}/{sig}/video.mp4   转存产物（能力 URL，路径签名即�
               <li>每日登录积分（默认开启，<code>daily_login_auto</code>）：后台启动即扫、每 30s 扫一次，按北京时间自然日对未领账号调上游 <code>points/tasks/complete</code>（<code>taskType=login</code>，幂等）；失败 1m→30m 退避；领取成功后回查余额。积分当日 24:00 清零，每天 0 点后最迟 ~30s 自动领取。</li>
             </ul>
           </div>
-        </div>
       </div>
     </section>
   </div>
@@ -665,6 +764,36 @@ GET  /files/{id}/{sig}/video.mp4   转存产物（能力 URL，路径签名即�
       <button class="icon ghost" data-close aria-label="关闭" type="button">×</button>
     </header>
     <div class="tab-pane" id="modalBody"></div>
+  </div>
+</div>
+
+<!-- 添加账号弹窗（手动导入：从浏览器 localStorage / 请求头取值） -->
+<div class="modal" id="addModal" hidden>
+  <div class="modal-back" data-close></div>
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="addTitle" style="width:min(640px,100%)">
+    <header>
+      <h3 id="addTitle">添加账号</h3>
+      <span class="grow"></span>
+      <button class="icon ghost" data-close aria-label="关闭" type="button">×</button>
+    </header>
+    <div class="tab-pane">
+      <div class="note" style="margin-bottom:10px">
+        从已登录 <code>seko.sensetime.com</code> 的浏览器取三个值：<code>localStorage["$_Seko_AI_Token"]</code>（JWT）、
+        <code>localStorage["$_Seko_AI_User_Id"]</code>、任意请求头里的 <code>clientid</code>（32 位 hex）。
+        提交后服务端先向上游校验凭据（只读余额），通过才入池；面板账号保存在 <code>data/panel_state.json</code>，与 config 账号合并。
+      </div>
+      <div class="form-grid">
+        <div class="fld-inline" style="min-width:150px"><label for="aName">账号名（可选）</label><input id="aName" placeholder="留空 = 用 user_id" autocomplete="off"></div>
+        <div class="fld-inline" style="min-width:170px"><label for="aUid">user_id</label><input id="aUid" autocomplete="off"></div>
+        <div class="fld-inline" style="min-width:240px;flex:1"><label for="aCid">clientid</label><input id="aCid" placeholder="32 位 hex" autocomplete="off"></div>
+      </div>
+      <label class="fld"><span class="lb">token（Bearer JWT，不含 “Bearer ” 前缀）</span><textarea id="aTok" rows="3" placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9…" style="min-height:66px"></textarea></label>
+      <label class="fld"><span class="lb">canvas_id（可选；留空自动发现第一条画布）</span><input id="aCanvas" placeholder="留空 = 首次请求自动发现" autocomplete="off"></label>
+      <div class="inline">
+        <button class="primary" id="addGo" type="button">校验并添加</button>
+        <span class="note" id="addOut"></span>
+      </div>
+    </div>
   </div>
 </div>
 
@@ -739,6 +868,10 @@ const S = {
   view: 'accounts', taskChip: 'all', taskQ: '', mediaChip: '', logChip: 'all', logQ: '',
   lastUpd: 0, online: false, lastVideoId: '',
   genRefs: [], // 参考图：{name, dataUrl}
+  accQ: '', accChip: 'all', accSort: 'default', // 账号池：搜索 / 筛选 / 排序
+  pointsHist: null, // /admin/points/history（余额流水）
+  pointsLogs: null, plAccount: '', // /admin/points/logs（上游积分流水）
+  mr: null, // /admin/model-redirect（模型重定向）
 };
 const TERMINAL = new Set(['succeeded', 'failed', 'expired', 'cancelled', 'completed']);
 function isTerminal(t){ return TERMINAL.has(t.status); }
@@ -749,9 +882,30 @@ function taskCls(st){
   return 'mute';
 }
 const SRC_LABEL = { ark: '方舟协议', videos: '/v1/videos', image: '同步生图' };
+// 上游积分明细 sourceType → 中文（未收录的原样显示）
+const POINTS_SRC_LABEL = {
+  login: '每日登录积分', register: '新人注册礼包', refund_points: '生成失败退款',
+  node2image: '图像生成', node2image_batch: '图像生成', node2video: '视频生成', multi_ref_video: '视频生成',
+  video_direct: '视频生成', video_direct_batch: '视频生成', shot2image: '分镜生图', shot2video: '分镜视频',
+  shot2image_batch: '分镜生图', shot2video_batch: '分镜视频', character2image: '角色生图',
+  lip_sync: '对口型视频', lip_sync_multi: '对口型视频', lip_sync_multi_batch: '对口型视频',
+  invite: '推荐奖励', invitee: '邀请注册奖励', invite_summary: '推荐奖励',
+  point_expiry_daily: '积分过期（每日登录）', point_expiry_internal: '奖励积分过期', point_expiry_member: '会员积分过期',
+  point_expiry_package: '积分包过期', purchase_points_package: '积分充值', quota_internal: '活动奖励', quota_ent: '团队积分发放',
+  image_upscale: '图像放大', video_enhance: '视频超清', image_redraw: '局部重绘', node_image_eliminate: '智能消除',
+  image_eliminate: '智能消除', image_fuse: '增加元素', node_text_chat: '文本生成', text2music: '音乐生成', node2audio: '音乐生成',
+  story_inference_image: '分镜推理生图', shot_composition: '多角度生图', multi_grid_image: '九宫格生图',
+  accelerated_channel: '加速通道', creatorSubmissionReward: '作品投稿奖励', activationCodeCredits: '激活码积分',
+};
+const HIST_SRC_LABEL = { init: '初始观测', refresh: '刷新余额', claim: '签到回查' };
 
 const VIEWS = {
-  accounts: { title: '账号池', meta: () => S.stats ? (S.stats.accounts.length + ' 个账号 · 余额已同步 ' + S.stats.points_known + '/' + S.stats.accounts.length) : '—' },
+  accounts: { title: '账号池', meta: () => {
+      if (!S.stats) return '—';
+      const a = S.stats.accounts, en = a.filter(x => !x.disabled);
+      return a.length + ' 个账号 · 余额 ' + (S.stats.points_known ? fmtNum(S.stats.points_total) : '—') +
+        ' · 今日签到 ' + en.filter(x => x.daily_login_today).length + '/' + en.length;
+  } },
   generate: { title: '生成调试', meta: () => '直连 /v1 接口 · 真实计费' },
   tasks:    { title: '任务与产物', meta: () => S.stats ? (S.stats.tasks_total + ' 个任务 · ' + S.stats.artifacts_total + ' 个产物') : '—' },
   overview: { title: '总览', meta: () => S.stats ? (S.stats.version + ' · 已运行 ' + fmtUptime(S.stats.uptime_s)) : '—' },
@@ -783,17 +937,21 @@ function toast(msg, kind){
 
 async function loadAll(silent){
   try {
-    const [stats, cfg, logs, errors] = await Promise.all([
+    const [stats, cfg, logs, errors, hist, mr] = await Promise.all([
       api('/v1/stats'),
       api('/admin/config'),
       api('/admin/logs?limit=200'),
       api('/admin/errors?days=7'),
+      api('/admin/points/history'),
+      api('/admin/model-redirect'),
     ]);
     S.stats = stats; S.cfg = cfg; S.errors = errors;
     S.logs = (logs && logs.logs) || [];
+    S.pointsHist = hist; S.mr = mr;
     S.online = true; S.lastUpd = Date.now();
     renderNav();
     render();
+    if (S.view === 'usage') loadPointsLogs(false);
     if (!silent) toast('已刷新', 'ok');
     // 首次打开时积分余额可能还在后台向上游查询：稍后自动补拉一次（最多 2 次）
     const pending = stats.accounts.filter(a => a.points_total == null && !a.points_error).length;
@@ -819,7 +977,6 @@ function renderNav(){
   const act = S.stats.tasks.filter(t => !isTerminal(t)).length;
   const b = $('navTaskBadge');
   if (act > 0) { b.hidden = false; b.textContent = act; } else { b.hidden = true; }
-  $('updNote').textContent = S.lastUpd ? ('更新于 ' + fmtClock(S.lastUpd)) : '';
 }
 
 // ── 视图切换 ──────────────────────────────────────────
@@ -830,10 +987,11 @@ function setView(v){
   document.querySelectorAll('.nav-i a').forEach(a => a.classList.toggle('on', a.dataset.view === v));
   $('ttl').textContent = VIEWS[v].title;
   render();
+  if (v === 'usage') loadPointsLogs(false); // 上游积分流水按需查询（不在 30s 轮询里打上游）
 }
 function render(){
   if (!S.stats) return;
-  $('subMeta').textContent = VIEWS[S.view].meta();
+  $('subMeta').textContent = VIEWS[S.view].meta() + (S.lastUpd ? ' · 更新 ' + fmtClock(S.lastUpd) : '');
   switch (S.view) {
     case 'accounts': renderAccounts(); break;
     case 'generate': renderGenerate(); break;
@@ -847,44 +1005,90 @@ function render(){
 }
 
 // ── 账号池 ────────────────────────────────────────────
+function accFiltered(){
+  const accts = S.stats.accounts;
+  const q = S.accQ.trim().toLowerCase();
+  const chip = S.accChip;
+  const rows = accts.filter(a => {
+    if (chip === 'usable' && !a.usable) return false;
+    if (chip === 'claimed' && !a.daily_login_today) return false;
+    if (chip === 'pending' && (a.daily_login_today || a.disabled)) return false;
+    if (chip === 'issues' && a.usable) return false;
+    if (chip === 'disabled' && !a.disabled) return false;
+    if (q) {
+      const hay = [a.name, a.user_id, a.token_subject, a.token_hint, a.client_id_hint, a.canvas_id, a.points_error, a.daily_login_error].join(' ').toLowerCase();
+      if (hay.indexOf(q) < 0) return false;
+    }
+    return true;
+  });
+  const pv = (v) => (v == null ? null : Number(v));
+  const rank = (a) => a.disabled ? 2 : (a.usable ? 3 : 0);
+  const byName = (a, b) => String(a.name).localeCompare(String(b.name));
+  const sorters = {
+    default: (a, b) => (rank(a) - rank(b)) || (Number(a.daily_login_today) - Number(b.daily_login_today)) || byName(a, b),
+    points_desc: (a, b) => ((pv(b.points_total) == null ? -1 : pv(b.points_total)) - (pv(a.points_total) == null ? -1 : pv(a.points_total))) || byName(a, b),
+    points_asc: (a, b) => ((pv(a.points_total) == null ? 1e12 : pv(a.points_total)) - (pv(b.points_total) == null ? 1e12 : pv(b.points_total))) || byName(a, b),
+    daily: (a, b) => (Number(a.daily_login_today) - Number(b.daily_login_today)) || (rank(a) - rank(b)) || byName(a, b),
+    name: byName,
+  };
+  rows.sort(sorters[S.accSort] || sorters.default);
+  return rows;
+}
+
 function renderAccounts(){
   const st = S.stats, accts = st.accounts;
-  const canvasOk = accts.filter(a => a.canvas_id).length;
+  const dailyOn = !S.cfg || S.cfg.daily_login_auto !== false;
+  const enabled = accts.filter(a => !a.disabled);
+  const usableN = accts.filter(a => a.usable).length;
+  const disabledN = accts.filter(a => a.disabled).length;
+  const claimedN = enabled.filter(a => a.daily_login_today).length;
   const cap = accts.reduce((n, a) => n + (a.capacity || 0), 0);
   const act = accts.reduce((n, a) => n + (a.active || 0), 0);
   $('aTotal').textContent = accts.length;
-  $('aCanvas').textContent = canvasOk + ' / ' + accts.length;
+  $('aUsable').textContent = usableN;
+  $('aDisabled').textContent = disabledN;
   $('aPoints').textContent = st.points_known ? fmtNum(st.points_total) : '—';
   $('aUsed').textContent = st.points_known ? fmtNum(st.points_used) : '—';
+  $('aDaily').textContent = dailyOn ? (claimedN + ' / ' + enabled.length) : '关闭';
   $('aSlots').textContent = act + ' / ' + cap;
-  $('aErrors').textContent = S.errors ? fmtInt(S.errors.failed) : '—';
-  const dailyOn = !S.cfg || S.cfg.daily_login_auto !== false;
-  $('accNote').textContent = '余额缓存 60s 自动刷新 · 手动刷新服务端 3s 节流 · 每日签到 每日 0 点后自动领取';
+  $('accNote').textContent = '余额缓存 60s · 手动刷新 3s 节流 · 签到 0 点后自动领';
 
-  const warns = [];
-  accts.forEach(a => {
-    if (!a.canvas_id) warns.push({ name: a.name, text: '未配置画布（首次请求自动发现）', bad: false });
-    if (a.points_error) warns.push({ name: a.name, text: '余额查询失败：' + a.points_error, bad: true });
-    if (dailyOn && !a.daily_login_today && a.daily_login_error) warns.push({ name: a.name, text: '每日签到失败：' + a.daily_login_error, bad: true });
-  });
+  // 告警条（对齐 miora2api 面板：pulse + 需要关注 + pills）
+  const bits = [];
+  const badDaily = dailyOn ? enabled.filter(a => !a.daily_login_today && a.daily_login_error) : [];
+  const badPoints = accts.filter(a => a.points_error);
+  const noCanvas = enabled.filter(a => !a.canvas_id);
+  const pending = dailyOn ? enabled.filter(a => !a.daily_login_today && !a.daily_login_error) : [];
+  if (badDaily.length) bits.push({ text: '签到失败 ' + badDaily.length, cls: 'bad' });
+  if (badPoints.length) bits.push({ text: '余额查询失败 ' + badPoints.length, cls: 'bad' });
+  if (noCanvas.length) bits.push({ text: '未配置画布 ' + noCanvas.length, cls: 'warn' });
+  if (pending.length) bits.push({ text: '今日待领取 ' + pending.length, cls: 'warn' });
+  if (disabledN) bits.push({ text: '已禁用 ' + disabledN, cls: 'mute' });
   const bar = $('alertBar');
-  if (warns.length) {
+  if (bits.length) {
     bar.hidden = false;
-    bar.className = warns.some(w => w.bad) ? 'sev-bad' : '';
-    bar.innerHTML = '<b style="font-size:13px">' + warns.length + ' 项需要关注</b>' + warns.map(w => '<span class="pill' + (w.bad ? ' bad' : '') + '">' + esc(w.name) + ' · ' + esc(w.text) + '</span>').join('');
+    bar.className = bits.some(b => b.cls === 'bad') ? 'sev-bad' : '';
+    $('alertDot').className = 'pulse ' + (bits.some(b => b.cls === 'bad') ? 'bad' : 'warn');
+    $('alertText').textContent = '需要关注';
+    $('alertChips').innerHTML = bits.map(b => '<span class="pill ' + b.cls + '">' + esc(b.text) + '</span>').join('');
   } else {
-    bar.hidden = true; bar.innerHTML = '';
+    bar.hidden = true; bar.className = '';
+    $('alertText').textContent = ''; $('alertChips').innerHTML = '';
   }
 
-  const rows = accts.map(a => {
-    const cls = a.status === 'warn' ? 'cool' : '';
+  const rows = accFiltered();
+  $('accBody').innerHTML = rows.length ? rows.map(a => {
+    const hasBad = !!(a.points_error || (dailyOn && !a.disabled && !a.daily_login_today && a.daily_login_error));
+    const cls = a.disabled ? 'dis' : (hasBad ? 'off' : (a.status === 'warn' ? 'cool' : ''));
     const pct = a.capacity > 0 ? Math.round(100 * a.active / a.capacity) : 0;
     const bal = a.points_total == null ? '<span class="of">—</span>' : fmtNum(a.points_total);
     const used = a.points_used == null ? '' : ' <span class="of">/ 已用 ' + fmtNum(a.points_used) + '</span>';
     const syncTag = a.points_error ? tag('查询失败', 'bad') : (a.points_total != null ? tag('已同步', 'ok') : tag('未查询', 'mute'));
     const fetched = a.points_fetched_at ? ' · ' + fmtTime(a.points_fetched_at).slice(11) : '';
     let daily;
-    if (!dailyOn) {
+    if (a.disabled) {
+      daily = '<div class="cell-sub">每日签到 ' + tag('已禁用', 'mute') + '</div>';
+    } else if (!dailyOn) {
       daily = '<div class="cell-sub">每日签到 ' + tag('未开启', 'mute') + '</div>';
     } else if (a.daily_login_today) {
       const how = a.daily_login_result === 'claimed' ? '本次领取' : '此前已领';
@@ -895,23 +1099,29 @@ function renderAccounts(){
     } else {
       daily = '<div class="cell-sub">每日签到 ' + tag('待领取', 'mute') + '</div>';
     }
-    const statusTag = a.status === 'ok' ? tag('可用', 'ok') : tag('注意', 'warn');
+    const statusTag = a.disabled ? tag('已禁用', 'mute') : (a.status === 'ok' ? tag('可用', 'ok') : tag('注意', 'warn'));
     const canvas = a.canvas_id
       ? '<span class="mono" style="font-size:12px">' + esc(a.canvas_id) + '</span>' + (a.canvas_discovered ? '<div class="cell-sub">自动发现（已缓存）</div>' : '')
       : '<span class="of">未配置 · 首次请求自动发现</span>';
-    const token = esc(a.token_subject || '—') + '<div class="cell-sub">' + esc(a.token_hint) + ' · cid ' + esc(a.client_id_hint) + '</div>';
+    let acts = '<button class="xs" type="button" data-act="refresh-acc" data-name="' + esc(a.name) + '" title="向上游查询该账号余额（3s 节流）">查余额</button>' +
+      '<button class="xs" type="button" data-act="claim-acc" data-name="' + esc(a.name) + '"' + (a.disabled ? ' disabled' : '') + ' title="领取该账号今日登录积分（幂等）">领积分</button>' +
+      (a.disabled
+        ? '<button class="xs" type="button" data-act="enable-acc" data-name="' + esc(a.name) + '" title="重新加入轮询选号">启用</button>'
+        : '<button class="xs" type="button" data-act="disable-acc" data-name="' + esc(a.name) + '" title="不参与轮询选号、不自动领登录积分">禁用</button>');
+    if (a.source === 'panel') acts += '<button class="xs danger" type="button" data-act="del-acc" data-name="' + esc(a.name) + '" title="仅面板添加的账号可删除">删除</button>';
+    const nameCell = '<div class="who"><div class="nm">' + esc(a.name) + (a.source === 'panel' ? ' ' + tag('面板', 'accent') : '') + '</div>' +
+      '<div class="id">uid ' + esc(a.user_id) + ' · ' + esc(a.token_subject || '—') + '</div>' +
+      '<div class="cell-sub">' + esc(a.token_hint) + ' · cid ' + esc(a.client_id_hint) + '</div></div>';
     return '<tr class="' + cls + '">' +
       '<td class="mark"><i></i></td>' +
-      '<td><div class="who"><div class="nm">' + esc(a.name) + '</div><div class="id">uid ' + esc(a.user_id) + '</div></div></td>' +
+      '<td>' + nameCell + '</td>' +
       '<td>' + statusTag + (a.points_error ? '<div class="cell-sub bad" title="' + esc(a.points_error) + '">' + esc(a.points_error) + '</div>' : '') + '</td>' +
       '<td><div class="cred"><span class="n">' + bal + '</span>' + used + '</div><div class="cell-sub">' + syncTag + fetched + '</div>' + daily + '</td>' +
       '<td>' + canvas + '</td>' +
-      '<td>' + token + '</td>' +
       '<td><span class="num">' + a.active + ' / ' + a.capacity + '</span><div class="bar' + (pct >= 100 ? ' warn' : '') + '"><i style="width:' + Math.min(100, pct) + '%"></i></div></td>' +
-      '<td class="acts"><button class="xs" type="button" data-act="refresh-acc" data-name="' + esc(a.name) + '">刷新余额</button> <button class="xs" type="button" data-act="claim-acc" data-name="' + esc(a.name) + '">领今日积分</button></td>' +
+      '<td class="acts">' + acts + '</td>' +
     '</tr>';
-  }).join('');
-  $('accBody').innerHTML = rows || '<tr><td colspan="8"><div class="empty">没有账号</div></td></tr>';
+  }).join('') : '<tr><td colspan="7"><div class="empty">' + (accts.length ? '没有匹配的账号' : '没有账号') + '</div></td></tr>';
 }
 
 // ── 生成调试 ──────────────────────────────────────────
@@ -1195,7 +1405,7 @@ function openTaskDetail(id){
     '<div class="note" style="margin:12px 0 6px">原始 JSON</div><pre class="out">' + esc(JSON.stringify(t, null, 2)) + '</pre>';
   $('modal').hidden = false;
 }
-function closeModal(){ $('modal').hidden = true; }
+function closeModal(){ document.querySelectorAll('.modal').forEach(m => { m.hidden = true; }); }
 
 // ── 总览 ──────────────────────────────────────────────
 function renderOverview(){
@@ -1279,6 +1489,78 @@ function renderUsage(){
     '<td><div class="cell-sub" style="max-width:260px" title="' + esc(r.prompt || '') + '">' + esc(r.prompt || '—') + '</div></td>' +
     '</tr>'
   ).join('') : '<tr><td colspan="10"><div class="empty">本次进程内还没有同步生图记录</div></td></tr>';
+
+  renderHist();
+  renderPointsLogs();
+}
+
+// ── 余额流水 / 积分流水 ────────────────────────────────
+function renderHist(){
+  const h = S.pointsHist;
+  if (!h) { $('histBody').innerHTML = '<tr><td colspan="6"><div class="empty">加载中…</div></td></tr>'; return; }
+  const events = h.events || [], sm = h.summary || {};
+  $('histNote').textContent = '共 ' + fmtInt(sm.events || 0) + ' 条 · 入账 +' + fmtNum(sm.gained || 0) + ' · 消耗 -' + fmtNum(sm.spent || 0);
+  $('histBody').innerHTML = events.length ? events.map(ev => {
+    const d = ev.delta;
+    const deltaTd = d == null ? '<span class="of">—</span>' : '<span class="tag ' + (d < 0 ? 'bad' : 'ok') + '">' + (d > 0 ? '+' : '') + fmtNum(d) + '</span>';
+    const before = ev.before == null ? '—' : fmtNum(ev.before);
+    return '<tr>' +
+      '<td class="num" style="font-size:12px">' + esc(fmtTime(ev.ts)) + '</td>' +
+      '<td>' + esc(ev.account) + '</td>' +
+      '<td class="num">' + esc(before) + ' → ' + fmtNum(ev.after) + '</td>' +
+      '<td>' + deltaTd + '</td>' +
+      '<td>' + tag(HIST_SRC_LABEL[ev.source] || ev.source || '—', ev.source === 'claim' ? 'accent' : 'mute') + '</td>' +
+      '<td style="font-size:11.5px;color:var(--ink-3)">' + esc(ev.note || '') + '</td>' +
+    '</tr>';
+  }).join('') : '<tr><td colspan="6"><div class="empty">暂无余额流水（刷新余额 / 对账 / 签到回查后出现）</div></td></tr>';
+}
+
+function plLabel(t){ return POINTS_SRC_LABEL[t] || t || '—'; }
+
+async function loadPointsLogs(force){
+  if (!S.stats) return;
+  const names = S.stats.accounts.map(a => a.name);
+  if (!S.plAccount || names.indexOf(S.plAccount) < 0) S.plAccount = names.length ? names[0] : '';
+  if (!S.plAccount) { S.pointsLogs = { ok: true, account: '', total: 0, rows: [] }; renderPointsLogs(); return; }
+  if (S.pointsLogs && S.pointsLogs.account === S.plAccount && !S.pointsLogs.error && !force) { renderPointsLogs(); return; }
+  S.pointsLogs = { account: S.plAccount, loading: true, rows: [] };
+  renderPointsLogs();
+  try {
+    const r = await api('/admin/points/logs?account=' + encodeURIComponent(S.plAccount) + '&limit=50');
+    if (S.plAccount === r.account) S.pointsLogs = r;
+  } catch (e) {
+    S.pointsLogs = { account: S.plAccount, error: e.message, rows: [] };
+  }
+  renderPointsLogs();
+}
+
+function renderPointsLogs(){
+  const pl = S.pointsLogs, sel = $('plAccount');
+  if (!sel.dataset.sig) sel.dataset.sig = '';
+  const names = (S.stats && S.stats.accounts ? S.stats.accounts : []).map(a => a.name);
+  const sig = names.join('|');
+  if (sel.dataset.sig !== sig) {
+    sel.innerHTML = names.length ? names.map(n => '<option value="' + esc(n) + '">' + esc(n) + '</option>').join('') : '<option value="">（无账号）</option>';
+    sel.dataset.sig = sig;
+  }
+  if (S.plAccount) sel.value = S.plAccount;
+  if (!pl || pl.loading) { $('plNote').textContent = ''; $('plBody').innerHTML = '<tr><td colspan="5"><div class="empty">查询中…</div></td></tr>'; return; }
+  if (pl.error) { $('plNote').textContent = ''; $('plBody').innerHTML = '<tr><td colspan="5"><div class="empty">查询失败：' + esc(pl.error) + '</div></td></tr>'; return; }
+  const rows = pl.rows || [];
+  $('plNote').textContent = pl.account ? ('共 ' + fmtInt(pl.total) + ' 条 · 显示最近 ' + rows.length + ' 条') : '';
+  $('plBody').innerHTML = rows.length ? rows.map(r => {
+    const pos = r.changeType === 'add' || r.changeType === 'purchase';
+    const dir = r.changeType === 'purchase' ? tag('购买', 'accent') : (pos ? tag('入账', 'ok') : tag('消耗', 'mute'));
+    const src = plLabel(r.sourceType) + (pos && r.changeType === 'add' && r.reversed ? '（失败退回）' : '');
+    const amt = '<span class="num" style="color:' + (pos ? 'var(--ok)' : 'var(--ink-2)') + '">' + (pos ? '+' : '-') + fmtNum(r.points) + '</span>';
+    return '<tr>' +
+      '<td class="num" style="font-size:12px">' + esc(fmtTime(Math.floor((r.createTime || 0) / 1000))) + '</td>' +
+      '<td>' + dir + '</td>' +
+      '<td>' + esc(src) + '</td>' +
+      '<td>' + amt + '</td>' +
+      '<td style="font-size:11.5px;color:var(--ink-3)">' + esc(r.discountDesc || '—') + '</td>' +
+    '</tr>';
+  }).join('') : '<tr><td colspan="5"><div class="empty">该账号暂无积分流水</div></td></tr>';
 }
 
 // ── 错误与日志 ────────────────────────────────────────
@@ -1325,9 +1607,37 @@ function renderErrors(){
   ).join('') : '<tr><td colspan="7"><div class="empty">没有匹配的请求日志</div></td></tr>';
 }
 
+// ── 模型重定向 ────────────────────────────────────────
+function renderModelRedirect(){
+  const mr = S.mr;
+  if (!mr) return;
+  const rules = mr.redirect || [];
+  $('mrNote').textContent = rules.length ? (rules.length + ' 条规则 · 即时生效') : '未配置规则';
+  if (mr.targets && mr.targets.length) $('mrTargets').textContent = mr.targets.join(' / ');
+  $('mrList').innerHTML = rules.length
+    ? '<div class="tbl-wrap"><table class="acc" style="min-width:0"><thead><tr><th>请求模型 from</th><th></th><th>上游模型 to</th><th class="c-acts">操作</th></tr></thead><tbody>' +
+      rules.map((r, i) =>
+        '<tr><td class="mono" style="font-size:12px">' + esc(r.from) + '</td><td class="of">→</td><td class="mono" style="font-size:12px">' + esc(r.to) + '</td>' +
+        '<td class="acts"><button class="xs danger" type="button" data-act="mr-del" data-idx="' + i + '">删除</button></td></tr>'
+      ).join('') + '</tbody></table></div>'
+    : '<div class="empty" style="padding:10px 0">还没有规则：所有请求按原名匹配内置模型 / 别名</div>';
+}
+
+async function saveModelRedirect(list, okMsg){
+  const r = await api('/admin/model-redirect', {
+    method: 'PUT',
+    headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ redirect: list }),
+  });
+  S.mr = Object.assign({}, S.mr || {}, { redirect: (r && r.redirect) || [] });
+  renderModels();
+  if (okMsg) toast(okMsg, 'ok');
+}
+
 // ── 模型与档位 ────────────────────────────────────────
 function renderModels(){
   const st = S.stats;
+  renderModelRedirect();
   $('modelImgBox').innerHTML = (st.models.image || []).map(m =>
     '<div class="box">' +
     '<header><h3>' + esc(m.name) + ' <span class="hint">' + esc(m.display_name) + ' · ' + esc(m.upstream) + '</span></h3><span class="grow"></span>' + tag(m.family || 'image', 'accent') + '</header>' +
@@ -1408,6 +1718,10 @@ function renderConfig(){
     ['启动时间 / 运行时长', fmtTime(c.started_at) + ' · ' + fmtUptime(c.uptime_s)],
   ];
   $('cfgKv').innerHTML = kv.map(x => '<tr><td>' + esc(x[0]) + '</td><td>' + esc(x[1]) + '</td></tr>').join('');
+  const env = c.env || [];
+  $('cfgEnv').innerHTML = env.length
+    ? env.map(e => '<tr><td><code>' + esc(e[0]) + '</code></td><td>' + esc(e[1]) + '</td></tr>').join('')
+    : '<tr><td colspan="2"><div class="empty">未设置 SEKO2API_* 环境变量（全部来自 config.json）</div></td></tr>';
 }
 
 // ── 事件绑定 ──────────────────────────────────────────
@@ -1420,6 +1734,7 @@ document.addEventListener('click', async (ev) => {
   if (close) { closeModal(); return; }
   const chip = ev.target.closest('.chip');
   if (chip) {
+    if (chip.parentElement && chip.parentElement.id === 'accChips') { S.accChip = chip.dataset.chip; setChip('accChips', 'chip', S.accChip); renderAccounts(); return; }
     if (chip.parentElement && chip.parentElement.id === 'taskChips') { S.taskChip = chip.dataset.chip; setChip('taskChips', 'chip', S.taskChip); renderTasks(); return; }
     if (chip.parentElement && chip.parentElement.id === 'mediaChips') { S.mediaChip = chip.dataset.chip; setChip('mediaChips', 'chip', S.mediaChip); renderTasks(); return; }
     if (chip.parentElement && chip.parentElement.id === 'logChips') { S.logChip = chip.dataset.chip; setChip('logChips', 'chip', S.logChip); renderErrors(); return; }
@@ -1449,6 +1764,40 @@ document.addEventListener('click', async (ev) => {
       toast('领取失败：' + e.message, 'bad');
       btn.disabled = false; btn.textContent = old;
     }
+  } else if (act === 'disable-acc' || act === 'enable-acc') {
+    const word = act === 'disable-acc' ? '禁用' : '启用';
+    btn.disabled = true;
+    try {
+      await api('/admin/accounts/' + encodeURIComponent(btn.dataset.name) + '/' + (act === 'disable-acc' ? 'disable' : 'enable'), { method: 'POST' });
+      toast(word + '成功：' + btn.dataset.name, 'ok');
+      await loadAll(true);
+    } catch (e) {
+      toast(word + '失败：' + e.message, 'bad');
+      btn.disabled = false;
+    }
+  } else if (act === 'del-acc') {
+    const name = btn.dataset.name;
+    if (!window.confirm('删除面板账号「' + name + '」？\n只会从账号池移除（config.json 里的账号不受影响），删除后不可恢复。')) return;
+    btn.disabled = true;
+    try {
+      await api('/admin/accounts/' + encodeURIComponent(name), { method: 'DELETE' });
+      toast('已删除账号 ' + name, 'ok');
+      await loadAll(true);
+    } catch (e) {
+      toast('删除失败：' + e.message, 'bad');
+      btn.disabled = false;
+    }
+  } else if (act === 'mr-del') {
+    const idx = Number(btn.dataset.idx);
+    const cur = (S.mr && S.mr.redirect) || [];
+    if (!(idx >= 0 && idx < cur.length)) return;
+    btn.disabled = true;
+    try {
+      await saveModelRedirect(cur.filter((_, i) => i !== idx), '已删除重定向规则');
+    } catch (e) {
+      toast('删除失败：' + e.message, 'bad');
+      btn.disabled = false;
+    }
   } else if (act === 'task-detail') {
     openTaskDetail(btn.dataset.id);
   }
@@ -1477,20 +1826,68 @@ $('btnRefreshCredits').addEventListener('click', async () => {
     toast('已向上游查询全部账号余额', 'ok');
     await loadAll(true);
   } catch (e) { toast('刷新失败：' + e.message, 'bad'); }
-  finally { b.disabled = false; b.textContent = '刷新全部余额'; }
+  finally { b.disabled = false; b.textContent = '刷新余额'; }
 });
-$('btnClaimDaily').addEventListener('click', async () => {
-  const b = $('btnClaimDaily'); b.disabled = true; b.textContent = '领取中…';
+$('btnReconcile').addEventListener('click', async () => {
+  const b = $('btnReconcile'); b.disabled = true; b.textContent = '对账中…';
   try {
-    const r = await api('/admin/accounts/claim-daily', { method: 'POST' });
-    const accts = (r && r.accounts) || [];
-    const okN = accts.filter(a => a.daily_login_today).length;
-    const bad = accts.filter(a => !a.daily_login_today && a.daily_login_error);
-    if (bad.length) toast('每日签到：' + okN + '/' + accts.length + ' 已领，失败 ' + bad.length + '（' + bad.map(a => a.name).join('、') + '）', 'bad');
-    else toast('每日签到：' + okN + '/' + accts.length + ' 今日已领', 'ok');
+    const r = await api('/admin/accounts/reconcile', { method: 'POST' });
+    const sm = (r && r.summary) || {};
+    const msg = '对账完成：今日签到 本次领取 ' + (sm.claimed || 0) + ' · 此前已领 ' + (sm.already || 0) + ' · 失败 ' + (sm.failed || 0) + '；余额已刷新';
+    toast(msg, sm.failed ? 'warn' : 'ok');
     await loadAll(true);
-  } catch (e) { toast('领取失败：' + e.message, 'bad'); }
-  finally { b.disabled = false; b.textContent = '领取今日积分'; }
+    if (S.view === 'usage') loadPointsLogs(true);
+  } catch (e) { toast('对账失败：' + e.message, 'bad'); }
+  finally { b.disabled = false; b.textContent = '对账'; }
+});
+$('btnAdd').addEventListener('click', () => {
+  $('addOut').textContent = '';
+  $('addModal').hidden = false;
+  setTimeout(() => { try { $('aName').focus(); } catch (e) {} }, 30);
+});
+$('addGo').addEventListener('click', async () => {
+  const body = {
+    name: $('aName').value.trim(),
+    token: $('aTok').value.trim(),
+    user_id: $('aUid').value.trim(),
+    clientid: $('aCid').value.trim(),
+    canvas_id: $('aCanvas').value.trim(),
+  };
+  if (!body.token || !body.user_id || !body.clientid) { $('addOut').textContent = 'token / user_id / clientid 必填'; return; }
+  const btn = $('addGo'); btn.disabled = true; $('addOut').textContent = '校验中（向上游读一次余额）…';
+  try {
+    const r = await api('/admin/accounts', {
+      method: 'POST',
+      headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    toast('已添加账号 ' + ((r && r.account && r.account.name) || body.name), 'ok');
+    ['aName', 'aTok', 'aUid', 'aCid', 'aCanvas'].forEach(id => { $(id).value = ''; });
+    $('addOut').textContent = '';
+    closeModal();
+    await loadAll(true);
+  } catch (e) {
+    $('addOut').textContent = '添加失败：' + e.message;
+    toast('添加失败：' + e.message, 'bad');
+  } finally { btn.disabled = false; }
+});
+$('accQ').addEventListener('input', (ev) => { S.accQ = ev.target.value; renderAccounts(); });
+$('accSort').addEventListener('change', (ev) => { S.accSort = ev.target.value; renderAccounts(); });
+$('plAccount').addEventListener('change', (ev) => { S.plAccount = ev.target.value; loadPointsLogs(true); });
+$('plRefresh').addEventListener('click', async () => {
+  const b = $('plRefresh'); b.disabled = true; b.textContent = '查询中…';
+  try { await loadPointsLogs(true); } finally { b.disabled = false; b.textContent = '刷新'; }
+});
+$('mrAdd').addEventListener('click', async () => {
+  const from = $('mrFrom').value.trim(), to = $('mrTo').value.trim();
+  if (!from || !to) { toast('请填写 from 和 to', 'warn'); return; }
+  const list = ((S.mr && S.mr.redirect) || []).concat([{ from: from, to: to }]);
+  const btn = $('mrAdd'); btn.disabled = true;
+  try {
+    await saveModelRedirect(list, '已添加重定向规则');
+    $('mrFrom').value = ''; $('mrTo').value = '';
+  } catch (e) { toast('添加失败：' + e.message, 'bad'); }
+  finally { btn.disabled = false; }
 });
 $('btnTheme').addEventListener('click', () => {
   const cur = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';

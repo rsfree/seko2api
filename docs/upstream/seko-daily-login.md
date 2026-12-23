@@ -111,3 +111,32 @@ const uu = async e => A.get(ot("/view/current"), { searchParams: e ? { forceRefr
 - **按北京时间自然日**：奖励当日 23:59:59（+08）到期、24:00 清零 ⇒ 每天 0 点之后都要重新领一次；容器时区可能是 UTC，必须按 UTC+8 算「今天」。
 - **幂等**：`1008000001` 视为「今天已领」；重复调用无副作用，可直接单请求 `complete`（与前端一致），无需先 `check`。
 - **奖励数额**：不硬编码 10，积分以 `view/current` 回查为准（不同会员档 `dailyGiftPoints` 可能不同）。
+
+---
+
+## 6. 相关：积分明细 `GET /points/view/logs`（2026-12-23 实测）
+
+面板「用量与成本 → 积分流水」用的上游官方流水（页面前端「积分明细」弹窗同款）。与 `/points/view/current` 不同，**响应是平铺对象**（`total/rows/code/msg` 都在顶层，无 `data` 信封）：
+
+```http
+GET /guodong-api/guodong-point-fusion/v1/points/view/logs?pageNum=1&pageSize=20
+→ {"total":54,"rows":[
+    {"changeType":"add","points":10,"sourceType":"login","reversed":0,"createTime":1797955202000,"discountDesc":"","id":"2135405008667422721","userId":"2135071855894355970"},
+    {"changeType":"deduct","points":1,"sourceType":"node2image","reversed":0,"createTime":1797944999000,"discountDesc":"","id":"2135362213352177665","userId":"2135071855894355970"},
+    {"changeType":"add","points":1,"sourceType":"refund_points","reversed":1,"createTime":1797944777000,"discountDesc":"", ...}
+  ],"code":200,"msg":"查询成功"}
+```
+
+| 字段 | 说明 |
+|---|---|
+| `changeType` | `add`（入账/退回）· `deduct`（消耗）· `purchase`（购买） |
+| `points` | 变动积分数（正数；方向看 `changeType`） |
+| `sourceType` | 来源：`login` 每日登录积分 · `register` 新人礼包 · `node2image` 图像生成 · `node2video` / `multi_ref_video` / `video_direct` 视频生成 · `refund_points` 生成失败退款 · `invite` / `invitee` 邀请 · `point_expiry_*` 积分过期 …（前端还有 i18n 映射表） |
+| `reversed` | `1` = 该笔随后被冲正（如先扣 1 分、失败后退回：`deduct reversed=1` + `add reversed=1 sourceType=refund_points`） |
+| `createTime` | 毫秒时间戳 |
+| `discountDesc` | 折扣说明（通常为空串） |
+
+- 分页：`pageNum` 从 1 起；`pageSize`（实测 20 可用，服务端上限未探，本服务夹在 1..100）。可选过滤 `changeType=deduct|add|purchase`、`sourceType=generation`（消耗）等。
+- 按时间倒序（最新在前）；`total` 为该账号全部记录数。
+- 业务错误时可能是普通信封 `{code,msg,data}`（无 `rows`）→ 本服务按 `code != 200` 归一为 `UpstreamError`。
+- 本服务实现：`Seko.PointsLogs`（`seko.go`）→ `GET /admin/points/logs?account=&limit=`（`panel_accounts.go`）。

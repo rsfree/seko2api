@@ -40,21 +40,27 @@ type fakeSeko struct {
 	t   *testing.T
 	srv *httptest.Server
 
-	mu           sync.Mutex
-	calls        []string
-	detailBody   string
-	detailCode   int
-	genVideoRes  string
-	genVideoCode int
-	checkOK      bool
-	pointsTotal  float64
-	pointsUsed   float64
+	mu            sync.Mutex
+	calls         []string
+	detailBody    string
+	detailCode    int
+	genVideoRes   string
+	genVideoCode  int
+	checkOK       bool
+	pointsTotal   float64
+	pointsUsed    float64
+	pointsBizCode int // !=0 → /points/view/current 返回该业务错误码
 
 	// 每日登录积分任务（/points/tasks/complete）：loginDone=今天已领；loginErrCode!=0 模拟上游拒绝。
 	loginDone      bool
 	loginErrCode   int
 	loginCalls     int
 	loginEncrypted bool // 最近一次请求是否带 encrypt-key（POST 必走 wasm 加密）
+
+	// 积分明细（/points/view/logs）：logsBody 非空时原样返回；logsBizCode!=0 返回业务错误信封。
+	logsBody    string
+	logsBizCode int
+	logsCalls   int
 
 	// 参考图/生图相关假响应
 	uploads      []fakeUpload
@@ -86,10 +92,32 @@ func newFakeSeko(t *testing.T) *fakeSeko {
 	mux.HandleFunc("/guodong-api/guodong-point-fusion/v1/points/view/current", func(w http.ResponseWriter, r *http.Request) {
 		f.record(r)
 		f.mu.Lock()
-		total, used := f.pointsTotal, f.pointsUsed
+		total, used, bizErr := f.pointsTotal, f.pointsUsed, f.pointsBizCode
 		f.mu.Unlock()
+		if bizErr != 0 {
+			b, _ := json.Marshal(map[string]any{"code": bizErr, "msg": "上游失败", "data": nil})
+			_, _ = w.Write(b)
+			return
+		}
 		b, _ := json.Marshal(map[string]any{"code": 200, "msg": "操作成功", "data": map[string]any{"total": total, "usedTotal": used}})
 		_, _ = w.Write(b)
+	})
+	mux.HandleFunc("/guodong-api/guodong-point-fusion/v1/points/view/logs", func(w http.ResponseWriter, r *http.Request) {
+		f.record(r)
+		f.mu.Lock()
+		f.logsCalls++
+		body, code := f.logsBody, f.logsBizCode
+		f.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case code != 0:
+			b, _ := json.Marshal(map[string]any{"code": code, "msg": "上游失败", "data": nil})
+			_, _ = w.Write(b)
+		case body != "":
+			_, _ = w.Write([]byte(body))
+		default:
+			_, _ = w.Write([]byte(`{"total":2,"rows":[{"id":"log-1","changeType":"add","points":10,"sourceType":"login","reversed":0,"createTime":1797955202000,"discountDesc":"","userId":"uid"},{"id":"log-2","changeType":"deduct","points":1,"sourceType":"node2image","reversed":0,"createTime":1797944999000,"discountDesc":"","userId":"uid"}],"code":200,"msg":"查询成功"}`))
+		}
 	})
 	mux.HandleFunc("/guodong-api/guodong-point-fusion/v1/points/tasks/complete", func(w http.ResponseWriter, r *http.Request) {
 		f.record(r)
@@ -321,6 +349,27 @@ func (f *fakeSeko) loginCompleteCalls() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.loginCalls
+}
+
+// setPointsBizErr 让 /points/view/current 返回业务错误码（0 = 正常）；用于模拟凭据失效。
+func (f *fakeSeko) setPointsBizErr(code int) {
+	f.mu.Lock()
+	f.pointsBizCode = code
+	f.mu.Unlock()
+}
+
+// setPointsLogs 定制积分明细响应（body 原样返回；bizCode!=0 返回业务错误信封）。
+func (f *fakeSeko) setPointsLogs(body string, bizCode int) {
+	f.mu.Lock()
+	f.logsBody, f.logsBizCode = body, bizCode
+	f.mu.Unlock()
+}
+
+// pointsLogsCalls 返回 /points/view/logs 被调用次数。
+func (f *fakeSeko) pointsLogsCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.logsCalls
 }
 
 // ---- 测试服务装配 ----

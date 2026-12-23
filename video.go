@@ -221,6 +221,7 @@ func (svc *Service) handleVideoCreate(w http.ResponseWriter, r *http.Request) {
 	if modelName == "" {
 		modelName = VideoModels[0].Name
 	}
+	modelName = svc.redirectModel(modelName)
 	model := FindVideoModel(modelName)
 	if model == nil {
 		writeAPIError(w, &apiError{Status: http.StatusNotFound, Code: codeNotFound,
@@ -300,6 +301,10 @@ func (svc *Service) handleVideoCreate(w http.ResponseWriter, r *http.Request) {
 
 	// 积分闸 + 并发闸（排队超过 max_waiting_requests 直接 429）
 	acc, sem := svc.pickAccount()
+	if acc == nil {
+		writeAPIError(w, &apiError{Status: http.StatusServiceUnavailable, Code: codeInternal, Message: "no enabled account available"})
+		return
+	}
 	setReqAccount(r, acc.Name)
 	ctx := r.Context()
 	if acquired, limited := svc.acquireAccountSlot(ctx, sem); limited {
@@ -395,15 +400,17 @@ func (svc *Service) videoTaskByID(id string) *videoTask {
 }
 
 func (svc *Service) taskAccount(name, userID string) *Account {
-	for i := range svc.cfg.Accounts {
-		acc := &svc.cfg.Accounts[i]
-		if acc.Name == name && (userID == "" || acc.UserID == userID) {
-			return acc
+	entries := svc.accts.list()
+	for _, e := range entries {
+		if e.Acc.Name == name && (userID == "" || e.Acc.UserID == userID) {
+			acc := e.Acc
+			return &acc
 		}
 	}
 	// 仅未记录任何账号信息的历史任务保留默认账号回退。
-	if name == "" && userID == "" && len(svc.cfg.Accounts) > 0 {
-		return &svc.cfg.Accounts[0]
+	if name == "" && userID == "" && len(entries) > 0 {
+		acc := entries[0].Acc
+		return &acc
 	}
 	return nil
 }

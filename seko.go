@@ -219,6 +219,66 @@ func (s *Seko) CompleteLoginTask(ctx context.Context, acc *Account) (claimed boo
 	return true, nil
 }
 
+// ---- 积分明细（上游「积分明细」弹窗同款接口） ----
+//
+// 实测（2026-12-23）：
+//   GET /guodong-api/guodong-point-fusion/v1/points/view/logs?pageNum=1&pageSize=20
+//   → {"total":54,"rows":[{"changeType":"add","points":10,"sourceType":"login","reversed":0,
+//       "createTime":1797955202000,"discountDesc":"","id":"…","userId":"…"}],"code":200,"msg":"查询成功"}
+// 响应形状与 /points/view/current 不同：total/rows 平铺在顶层（不是 data 信封），code/msg 也在顶层。
+
+// PointsLogRow 是积分明细的一条记录。
+type PointsLogRow struct {
+	ID           string  `json:"id"`
+	ChangeType   string  `json:"changeType"` // add（入账）| deduct（消耗）| purchase（购买）
+	Points       float64 `json:"points"`
+	SourceType   string  `json:"sourceType"` // login / register / node2image / node2video / refund_points …
+	Reversed     int     `json:"reversed"`   // 1 = 失败退回后冲正
+	CreateTime   int64   `json:"createTime"` // 毫秒时间戳
+	DiscountDesc string  `json:"discountDesc"`
+}
+
+// PointsLogPage 是一页积分明细。
+type PointsLogPage struct {
+	Total int
+	Rows  []PointsLogRow
+}
+
+// PointsLogs 查询账号的积分明细（按时间倒序）。pageSize 夹在 1..100。
+func (s *Seko) PointsLogs(ctx context.Context, acc *Account, pageNum, pageSize int) (*PointsLogPage, error) {
+	if pageNum <= 0 {
+		pageNum = 1
+	}
+	if pageSize <= 0 {
+		pageSize = 20
+	}
+	if pageSize > 100 {
+		pageSize = 100
+	}
+	path := fmt.Sprintf("/guodong-api/guodong-point-fusion/v1/points/view/logs?pageNum=%d&pageSize=%d", pageNum, pageSize)
+	raw, err := s.doRaw(ctx, acc, http.MethodGet, path, nil)
+	if err != nil {
+		return nil, err
+	}
+	var out struct {
+		Total int            `json:"total"`
+		Rows  []PointsLogRow `json:"rows"`
+		Code  int            `json:"code"`
+		Msg   string         `json:"msg"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, &UpstreamError{HTTPStatus: 200, Msg: "unexpected points logs payload"}
+	}
+	// 正常响应 code=200；业务错误信封（无 rows）在这里被识别。
+	if out.Code != 0 && out.Code != 200 {
+		return nil, &UpstreamError{HTTPStatus: 200, BizCode: out.Code, Msg: out.Msg}
+	}
+	if out.Rows == nil {
+		out.Rows = []PointsLogRow{}
+	}
+	return &PointsLogPage{Total: out.Total, Rows: out.Rows}, nil
+}
+
 // CheckPoints 询问上游「积分是否够扣 amount」。不回显余额数字之外的任何信息。
 func (s *Seko) CheckPoints(ctx context.Context, acc *Account, amount int) (bool, error) {
 	data, err := s.do(ctx, acc, http.MethodGet, fmt.Sprintf("/guodong-api/guodong-point-fusion/v1/points/view/check?amount=%d", amount), nil)

@@ -11,7 +11,7 @@
 ├── .env                   # SEKO2API_IMAGE_TAG=0.5.x（钉具体版本，回滚改这里）
 ├── conf/
 │   └── config.json        # 生产配置（api_keys + 账号池 token；600，属主 65532）—— 目录挂载
-├── data/                  # ark_tasks.json + artifacts/（700，属主 65532）
+├── data/                  # ark_tasks.json + artifacts/ + panel_state.json（面板账号/禁用名单/模型重定向；700，属主 65532）
 └── nginx/                 # 站点配置与签发脚本（真源在仓库 deploy/ai-prod/nginx/）
 ```
 
@@ -32,7 +32,7 @@ curl -s --noproxy '*' http://127.0.0.1:39087/healthz   # 存活（恒 200；含�
 
 ```bash
 cd /opt/seko2api
-sed -i 's/^SEKO2API_IMAGE_TAG=.*/SEKO2API_IMAGE_TAG=0.5.9/' .env
+sed -i 's/^SEKO2API_IMAGE_TAG=.*/SEKO2API_IMAGE_TAG=0.5.10/' .env
 docker compose pull && docker compose up -d
 curl -s --noproxy '*' http://127.0.0.1:39087/healthz
 ```
@@ -73,6 +73,11 @@ grep '^SEKO2API_PANEL_AUTH=' /opt/seko2api/.env      # 查看（user:pass）
 - 日志关键字：`daily-login <账号>: claimed today's login points` / `already claimed today` / 失败与下次重试间隔。
 - 面板账号池每行显示「每日签到」状态，`领取今日积分` 按钮 = `POST /admin/accounts/claim-daily`（已领跳过、失败立即重试）。
 - 上游接口事实见 `docs/upstream/seko-daily-login.md`。
+
+## 面板可写状态（panel_state.json，v0.5.10）
+
+面板「添加账号 / 禁用 / 启用 / 删除」「模型重定向」只写 `/data/panel_state.json`（挂载卷内，0600，原子写；**不改 conf/config.json**）。
+备份/迁移带上它；删掉它 = 回到「只有 config 账号 + 无重定向规则」的状态（config 账号不受影响）。
 
 ## 配置要点
 

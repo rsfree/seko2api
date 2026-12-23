@@ -1301,7 +1301,8 @@ func envView() [][2]string {
 			continue
 		}
 		un := strings.ToUpper(name)
-		for _, kw := range []string{"TOKEN", "KEY", "AUTH", "SECRET", "CLIENTID", "USER_ID"} {
+		// 疑似凭据：token / bearer / API Key / 账号标识类变量一律隐藏（别把 *_RATE_LIMIT_RPM 这类数值配置误伤）。
+		for _, kw := range []string{"TOKEN", "SECRET", "AUTH", "API_KEYS", "CLIENTID", "USER_ID"} {
 			if strings.Contains(un, kw) {
 				val = "已设置（隐藏）"
 				break

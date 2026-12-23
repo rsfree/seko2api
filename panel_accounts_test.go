@@ -804,3 +804,35 @@ func TestNewAdminEndpointsRequirePanelAuth(t *testing.T) {
 		t.Fatalf("unauthenticated requests reached upstream: complete=%d points=%d", f.loginCompleteCalls(), f.count("/points/view/current"))
 	}
 }
+
+// ---- 环境变量表（/admin/config env）：凭据类隐藏、数值类照给 ----
+
+func TestEnvViewMasksSecrets(t *testing.T) {
+	t.Setenv("SEKO2API_API_KEYS", "sk-should-not-leak")
+	t.Setenv("SEKO2API_TOKEN", "tok-should-not-leak")
+	t.Setenv("SEKO2API_PANEL_AUTH", "seko:pw-should-not-leak")
+	t.Setenv("SEKO2API_API_KEY_RATE_LIMIT_RPM", "600")
+	t.Setenv("SEKO2API_LISTEN", "127.0.0.1:8790")
+	got := map[string]string{}
+	for _, kv := range envView() {
+		got[kv[0]] = kv[1]
+	}
+	for _, name := range []string{"SEKO2API_API_KEYS", "SEKO2API_TOKEN", "SEKO2API_PANEL_AUTH"} {
+		if got[name] != "已设置（隐藏）" {
+			t.Fatalf("%s = %q, want hidden", name, got[name])
+		}
+	}
+	if got["SEKO2API_API_KEY_RATE_LIMIT_RPM"] != "600" {
+		t.Fatalf("RATE_LIMIT_RPM = %q, want 600 (not masked)", got["SEKO2API_API_KEY_RATE_LIMIT_RPM"])
+	}
+	if got["SEKO2API_LISTEN"] != "127.0.0.1:8790" {
+		t.Fatalf("LISTEN = %q", got["SEKO2API_LISTEN"])
+	}
+	// 非 SEKO2API_ 前缀的变量不列出
+	t.Setenv("PATH", "/usr/bin")
+	for _, kv := range envView() {
+		if !strings.HasPrefix(kv[0], "SEKO2API_") {
+			t.Fatalf("unexpected env entry %q", kv[0])
+		}
+	}
+}

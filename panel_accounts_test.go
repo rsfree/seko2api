@@ -628,8 +628,8 @@ func TestAdminModelRedirectEndpointsAndRequests(t *testing.T) {
 		Targets  []string            `json:"targets"`
 	}
 	decodePanelResp(t, rec, &got)
-	if !got.OK || len(got.Redirect) != 0 || len(got.Targets) != 2 {
-		t.Fatalf("initial redirect = %+v", got)
+	if !got.OK || len(got.Redirect) != 0 || len(got.Targets) != len(Models)+len(VideoModels) {
+		t.Fatalf("initial redirect = %+v (targets want %d)", got, len(Models)+len(VideoModels))
 	}
 	// to 不是已知模型 → 400 且不落盘
 	rec = panelDo(t, svc, http.MethodPut, "/admin/model-redirect", `{"redirect":[{"from":"x","to":"nope-model"}]}`)

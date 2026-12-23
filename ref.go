@@ -116,8 +116,14 @@ func parseRefImages(raw json.RawMessage, m *ModelDef) ([]refImageInput, error) {
 	if len(items) == 0 {
 		return nil, nil
 	}
-	if m != nil && m.MaxRefs > 0 && len(items) > m.MaxRefs {
-		return nil, refErr("too many reference images: %d (max %d for %s)", len(items), m.MaxRefs, m.Name)
+	if m != nil {
+		if m.MaxRefs <= 0 {
+			// maxReferenceCount=0 的模型（极致美学系列 / z-image / Seko Image 等）gen-image 不接受参考图 ⇒ 显式 400。
+			return nil, refErr("reference images (image field) are not supported by %s", m.Name)
+		}
+		if len(items) > m.MaxRefs {
+			return nil, refErr("too many reference images: %d (max %d for %s)", len(items), m.MaxRefs, m.Name)
+		}
 	}
 	out := make([]refImageInput, 0, len(items))
 	for i, it := range items {

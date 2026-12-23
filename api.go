@@ -289,6 +289,7 @@ type imageGenRequest struct {
 	Ratio       string `json:"ratio"`
 	Resolution  string `json:"resolution"`
 	Background  string `json:"background"`
+	Quality     string `json:"quality"` // 画质档 low|medium|high|xhigh|max 或 1-5（仅支持 supportImageQuality 的模型；缺省 = 模型默认画质）
 	// 本服务不支持、给了就 400 的字段
 	SequentialImageGeneration json.RawMessage `json:"sequential_image_generation"`
 }
@@ -438,6 +439,39 @@ func (svc *Service) handleImagesGenerations(w http.ResponseWriter, r *http.Reque
 		writeAPIError(w, errInvalid("%s", err.Error()))
 		return
 	}
+	if bgType != 0 {
+		// 只有 supportImageBackgroundType 非空的模型（NB3 / 即梦5.5 / G2.5·G2.6 系列）接受 backgroundType；
+		// 其余模型显式 400，不静默丢弃（画布前端同样只在模型支持时才下发）。
+		if !model.SupportsBackground() {
+			writeAPIError(w, errInvalid("background is not supported by %s", model.Name))
+			return
+		}
+		if !containsInt(model.Backgrounds, bgType) {
+			writeAPIError(w, errInvalid("background %q is not supported by %s", req.Background, model.Name))
+			return
+		}
+	}
+
+	// 画质档：仅 supportImageQuality 非空的模型接受 quality；支持画质的模型缺省用其默认画质（medium）。
+	quality, err := ParseQuality(req.Quality)
+	if err != nil {
+		writeAPIError(w, errInvalid("%s", err.Error()))
+		return
+	}
+	if !model.SupportsQuality() {
+		if quality != 0 {
+			writeAPIError(w, errInvalid("quality is not supported by %s (fixed quality)", model.Name))
+			return
+		}
+		quality = 0
+	} else {
+		quality = model.EffectiveQuality(quality)
+		if !containsInt(model.Qualities, quality) {
+			writeAPIError(w, errInvalid("quality %q is not supported by %s (supported: %s)",
+				req.Quality, model.Name, strings.Join(qualityListNames(model.Qualities), ", ")))
+			return
+		}
+	}
 
 	respFormat := strings.ToLower(strings.TrimSpace(req.ResponseFormat))
 	if respFormat != "b64_json" {
@@ -469,7 +503,7 @@ func (svc *Service) handleImagesGenerations(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	cost := model.PointsFor(plan.Res.Type) * count
+	cost := model.PointsFor(plan.Res.Type, quality) * count
 	if ok, err := svc.sk.CheckPoints(ctx, acc, cost); err == nil && !ok {
 		w.Header().Set("Retry-After", "60")
 		writeAPIError(w, &apiError{Status: http.StatusTooManyRequests, Code: codeRateLimit, Message: "upstream account has insufficient points"})
@@ -511,6 +545,9 @@ func (svc *Service) handleImagesGenerations(w http.ResponseWriter, r *http.Reque
 	if bgType != 0 {
 		genReq.BackgroundType = &bgType
 	}
+	if quality != 0 {
+		genReq.ImageQuality = &quality
+	}
 
 	sub, err := svc.sk.GenImage(ctx, acc, genReq)
 	if err != nil {
@@ -518,8 +555,8 @@ func (svc *Service) handleImagesGenerations(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	nodeID := sub.NodeID
-	log.Printf("gen submitted model=%s size=%s ratio=%s/%s n=%d bg=%d refs=%d account=%s node=%s",
-		model.Name, req.Size, plan.Ratio.Name, plan.Res.Name, count, bgType, len(refNodeIDs), acc.Name, nodeID)
+	log.Printf("gen submitted model=%s size=%s ratio=%s/%s n=%d bg=%d quality=%d refs=%d account=%s node=%s",
+		model.Name, req.Size, plan.Ratio.Name, plan.Res.Name, count, bgType, quality, len(refNodeIDs), acc.Name, nodeID)
 
 	detail, err := svc.pollNode(ctx, acc, nodeID, count)
 	if err != nil {
@@ -627,7 +664,21 @@ func modelListString() string {
 	for _, m := range Models {
 		names = append(names, m.Name)
 	}
+	if len(names) > 8 {
+		return strings.Join(names[:8], ", ") + fmt.Sprintf(", … (%d image models; GET /v1/models for the full list)", len(names))
+	}
 	return strings.Join(names, ", ")
+}
+
+// qualityListNames 把画质 id 列表翻成英文档位名（错误信息用）。
+func qualityListNames(ids []int) []string {
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if n := QualityName(id); n != "" {
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 // pickAccount 轮询选号（跳过禁用账号），返回账号拷贝与其并发闸；无可选账号 → (nil, nil)。

@@ -2,7 +2,7 @@
 
 把商汤 **Seko**（`seko.sensetime.com`）网页端「无限画布」的生图 / 生视频能力反代成 OpenAI 风格 API。
 
-- **图片**：`POST /v1/images/generations` — NB 3（`sky-nano-banana-3`），文生图，同步出结果
+- **图片**：`POST /v1/images/generations` — **32 个图片模型全量**（`seko-nb3` 全能图片 NB 3 为默认；其余用站点 code 直呼：`sky-gpt-image-2.6-flare`、`fal-gpt-image-2-medium-quality`、`seko-auto`、`kling-image-4-0`、`qwen-image-3.0`、`z-image`…，见 §2.1 / [`docs/upstream/seko-image-models.md`](docs/upstream/seko-image-models.md)），文生图 + 参考图，同步出结果
 - **视频（方舟协议面，推荐）**：`POST /api/v3/contents/generations/tasks` → `GET /api/v3/contents/generations/tasks/{id}`（+ 列表 / DELETE / 回调 / dry-run）— 逐字对齐火山方舟 Seedance 视频生成契约：创建只回 `{id}`、六态任务对象、`usage.points` 实扣积分、方舟错误信封（见 §2.7 与 [`docs/ark-protocol.md`](docs/ark-protocol.md)）
 - **产物转存（v0.4）**：方舟面任务成功后自动把上游 mp4 抓回本地，`content.video_url` 换成带签名的自有 URL（`/files/{id}/{sig}/video.mp4`，不暴露上游域名、不依赖上游链接寿命）
 - **视频（`/v1/videos` 自定义面，v0.2）**：`POST /v1/videos` → `GET /v1/videos/{id}` → `GET /v1/videos/{id}/content` — 同一上游、同一模型的简化异步任务面
@@ -13,13 +13,15 @@
 - **保留期清理（v0.5.7）**：终态任务与转存产物默认保留 7 天 / 上限 2000 条，过期自动清理（含孤儿产物与 `/v1/videos` 内存任务）；按 API Key 令牌桶限流（默认 600 次/分钟）；等待账号槽位超过 32 个直接 429（见 §3、§6）
 - **每日登录积分自动领取（v0.5.9）**：每天北京时间 0 点后自动为所有账号领取当日登录积分（10 分/账号，当日有效）；启动即补领、失败指数退避重试，面板可看状态/手动领取（见 §2.8）
 - **管理面板对齐 miora2api（v0.5.10）**：账号池搜索 / 筛选 / 排序 / 告警条、一键对账、行内启停 / 删除、手动添加账号（先向上游探活，落 `data/panel_state.json`）；模型重定向（from → to，`*` 通配，热生效，见 §2.9）；用量页新增余额流水（观测留痕）与积分流水（上游官方积分明细）
+- **图片模型全表（v0.5.13）**：站点 `stories/settings` 的 32 个图片模型全部接入（每模型独立的能力/价格元数据：档位 · 比例 · 张数 · Prompt 长度 · 参考图上限 · 背景档 · 画质档 · 积分价）；`quality`（画质档）参数、按模型校验（不支持的能力显式 400，不静默丢）；面板「模型与档位」改为可搜索/筛选的模型表 + 详情价格矩阵
 - 未支持的能力（图生图 `image`/`mask`、水印、视频参考图、付费分辨率…）**显式 400**，不静默丢参数
 
 > 本项目与商汤科技无关，非官方、未获授权，仅用于本人授权账号的协议互操作与个人学习。
 > 仓库不含任何账号凭据；`config.json` 已被 `.gitignore` 忽略。
 
 接口逆向细节、加密层、全端点表、踩坑：
-[`docs/upstream/seko-nb3-api.md`](docs/upstream/seko-nb3-api.md)（图片）、
+[`docs/upstream/seko-nb3-api.md`](docs/upstream/seko-nb3-api.md)（图片 · NB3 链路）、
+[`docs/upstream/seko-image-models.md`](docs/upstream/seko-image-models.md)（图片 · 32 个模型全表 / 画质档 / 价格表）、
 [`docs/upstream/seko-video-api.md`](docs/upstream/seko-video-api.md)（视频）、
 [`docs/upstream/seko-daily-login.md`](docs/upstream/seko-daily-login.md)（每日登录积分）。
 方舟协议面的映射 / 降级矩阵 / 状态机 / 错误码 / 未做清单：[`docs/ark-protocol.md`](docs/ark-protocol.md)。
@@ -105,18 +107,19 @@ curl http://127.0.0.1:8790/api/v3/contents/generations/tasks/cgt-20261222080000-
 
 | 字段 | 类型 | 缺省 | 说明 |
 |---|---|---|---|
-| `model` | string | `seko-nb3` | 主名 `seko-nb3`；别名 `nb3` / `nano-banana-3` / `sky-nano-banana-3`。响应里**原样回显客户端给的名字** |
-| `prompt` | string | — | 必填；NB3：3 ~ 5000 字 |
-| `size` | string | `1:1 · 1K` | 见 §2.2 |
-| `n` | int | 1 | 只收 `1 / 2 / 4`（NB3 的 `supportGenerationLimits`），其它 → 400。**返回 `n` 张、扣 `n` 份积分**（v0.2 修复：此前只返回先完成的那一张） |
+| `model` | string | `seko-nb3` | **32 个图片模型**（见 §2.3 / [`docs/upstream/seko-image-models.md`](docs/upstream/seko-image-models.md)）。`seko-nb3`（别名 `nb3` / `nano-banana-3` / `sky-nano-banana-3` / `nb3-1k` / `全能图片 NB 3`）为默认；`seko-auto`（别名 `auto` / `智能选择`）；其余 30 个直接用站点 code（如 `sky-gpt-image-2.6-flare`、`gpt-image-2.6-flare`、`g2.6-pro`、`fal-gpt-image-2-medium-quality`、`kling-image-4-0`、`volc_seedream_v55`、`qwen-image-3.0`、`z-image`、`ali-youchuan-v82`、`MiniMax-H3-image`、`seko_idx`…），大小写不敏感，中文展示名也是别名。响应里**原样回显客户端给的名字** |
+| `prompt` | string | — | 必填；长度按模型（`minTextCount ~ maxTextCount`，如 NB3 3 ~ 5000、z-image 3 ~ 800、kling-image-4-0 3 ~ 21000、MiniMax-H3 3 ~ 32000） |
+| `size` | string | `1:1 · 模型默认档位` | 见 §2.2。档位/比例超出该模型支持范围 → 400（message 列出支持的档位/比例） |
+| `n` | int | 1（模型支持单张时） | 只收该模型 `supportGenerationLimits` 内的值（多数为 `1 / 2 / 4`；**极致美学 `ali-youchuan-*` 只有 `4`**，此时 `n` 必填 4，省略 → 400）。**返回 `n` 张、扣 `n` 份积分** |
 | `response_format` | string | `url` | `url` 或 `b64_json`；其它值按 `url` 处理 |
-| `image` | string \| string[] | — | **参考图（v0.5.4）**：图生图 / 多图生图。1 ~ 14 项，每项为 `data:image/<jpeg\|png\|webp>;base64,...`、`http(s)://` URL 或裸 base64；JPEG / PNG / WebP，单张 ≤ 7 MiB。单张 = 图生图，数组多张 = 多图参考（顺序即参考顺序） |
-| `mask` | any | — | **不支持**：非空即 400（NB3 的 `gen-image` 没有 mask 参数） |
-| `watermark` | bool | false | `true` → 400（NB3 产物本身无水印） |
+| `image` | string \| string[] | — | **参考图（v0.5.4）**：图生图 / 多图生图。1 ~ 模型 `maxReferenceCount` 项（NB3 = 14，`qwen-image-3.0` = 3，`MiniMax-H3-*` = 16…），每项为 `data:image/<jpeg\|png\|webp>;base64,...`、`http(s)://` URL 或裸 base64；JPEG / PNG / WebP，单张 ≤ 7 MiB。单张 = 图生图，数组多张 = 多图参考（顺序即参考顺序）。**`maxReferenceCount=0` 的模型（`ali-youchuan-*` / `z-image` / `sensetime`）传 `image` → 400** |
+| `mask` | any | — | **不支持**：非空即 400（`gen-image` 没有 mask 参数） |
+| `watermark` | bool | false | `true` → 400（产物本身无水印） |
 | `sequential_image_generation` | string | — | 不支持，非空即 400 |
 | `aspect_ratio` / `ratio` | string | — | vendor extra：比例（同 `size` 的比例 token，覆盖 `size` 里的比例） |
 | `resolution` | string | — | vendor extra：`1K` / `2K` / `4K`（覆盖 `size` 里的档位） |
-| `background` | string | `auto` | `auto`(自动) / `opaque`(保留背景) / `transparent`(透明背景) → 站点的 `backgroundType=1/2/3`。`transparent` 返回 **PNG RGBA（带 alpha）**，`opaque` 返回 JPEG RGB，`auto` 由模型决定（贴纸类 prompt 也会出透明 PNG）。见下方「背景三档」 |
+| `background` | string | 不传（模型默认） | `auto`(自动) / `opaque`(保留背景) / `transparent`(透明背景) → 站点的 `backgroundType=1/2/3`。**仅 6 个模型支持**（`seko-nb3` / `volc_seedream_v55` / `sky-gpt-image-2.5\|2.6-flare\|sunburst`）；其余模型传了 → 400。`transparent` 返回 **PNG RGBA（带 alpha）**，`opaque` 返回 JPEG RGB，`auto` 由模型决定。见下方「背景三档」 |
+| `quality` | string | 模型默认画质（`medium`） | **画质档（v0.5.13）**：`low` / `medium` / `high` / `xhigh` / `max` 或 `1`~`5`（也认中文 `低画质`/`标准画质`/`高画质`/`超高画质`/`极致画质`）→ 站点的 `imageQuality=1..5`。**仅 5 个模型支持**（`fal-gpt-image-2-medium-quality` 只有 low/medium/high；`sky-gpt-image-2.5-flare` / `sky-gpt-image-2.5-sunburst` / `sky-gpt-image-2.6-flare` / `sky-gpt-image-2.6-sunburst` 有 1..5）；其余模型传了 → 400；超出该模型可选画质 → 400（列出可选）。价格随档位 × 画质变化（如 G2.6 Fast 1K：low=2 / medium=4 / high=13 / xhigh=16 / max=22） |
 
 未知字段忽略（不转发）。`mask` 三档处理里本渠道落在第三档：**拒绝**（明确 400，不假装支持）。
 
@@ -148,7 +151,7 @@ curl http://127.0.0.1:8790/api/v3/contents/generations/tasks/cgt-20261222080000-
 | `data[]` | `{"url": 直链}` 或 `{"b64_json": ...}`（互斥） |
 | `model` | 客户端请求名回显（不泄上游 code） |
 | `usage.generated_images` | 实际张数 |
-| `usage.points` | 上游实际扣的积分（`generations[].deductPoints` 求和；促销期 1K=1 / 2K=2 / 4K=4） |
+| `usage.points` | 上游实际扣的积分（`generations[].deductPoints` 求和）。促销已结束（2026-12-22 23:59:59），现价：NB3 原价 1K=4 / 2K=5 / 4K=10；其余模型见 [`docs/upstream/seko-image-models.md`](docs/upstream/seko-image-models.md) |
 | `size` | **产物真实像素**（解析文件头得到，如 `1344x756`） |
 | `size_requested` | 客户端原话（没传则省略） |
 | `size_applied` | `exact`（要求像素=实际像素）· `ratio_only`（按比例/档位吸附）· `native`（没指定，默认档） |
@@ -159,9 +162,9 @@ curl http://127.0.0.1:8790/api/v3/contents/generations/tasks/cgt-20261222080000-
 
 | 写法 | 结果（比例 · 档位） | `size_applied` |
 |---|---|---|
-| 不传 | 1:1 · 1K（实测 1024×1024） | `native` |
-| `1K` / `2K` / `4K` | 1:1 · 对应档位 | `ratio_only` |
-| `16:9` / `9:16` / `3:4` / `4:3` / `21:9` / `1:1` | 对应比例 · 1K | `ratio_only` |
+| 不传 | 1:1 · **模型默认档位**（NB3 = 1K，实测 1024×1024；`fal-gpt-image-2-medium-quality` / `sky-gpt-image-2.6-*` 等默认 2K） | `native` |
+| `1K` / `2K` / `4K` | 1:1 · 对应档位（该模型不支持该档位 → 400） | `ratio_only` |
+| `16:9` / `9:16` / `3:4` / `4:3` / `21:9` / `1:1` | 对应比例 · 模型默认档位（无 `21:9` 的模型：`auto` / `z-image` / `sensetime` / `seko_idx` → 400） | `ratio_only` |
 | `2K\|16:9`、`16:9 4K` | 组合 | `ratio_only` |
 | `1024x1024` / `1024*1024` / `1024×1024` | 按最近比例 + 面积吸附档位（≤2.4MP→1K，≤12MP→2K，否则 4K） | `ratio_only`（像素恰等于实际时 `exact`） |
 | `3K` / `bogus` | 400 `InvalidParameter`（NB3 没有 3K） | — |
@@ -170,7 +173,11 @@ curl http://127.0.0.1:8790/api/v3/contents/generations/tasks/cgt-20261222080000-
 
 ### 2.3 `GET /v1/models`
 
-`{"object":"list","data":[{"id":"seko-nb3","object":"model",...},{"id":"seko-video-2.0","object":"model",...}]}`
+`{"object":"list","data":[{"id":"seko-nb3","object":"model",...}, …32 个图片模型…, {"id":"seko-video-2.0","object":"model",...}]}`
+
+顺序：`seko-nb3` 在最前，其后按站点 `sort` 字段排列的 31 个图片模型（`seko-auto`、`q2-pro-square-grid`、`fal-gpt-image-2-medium-quality-square-grid`、`volc_seedream_v50_pro-square-grid`、`fal-gpt-image-2-medium-quality`、`sensenova-u1.6-lite`、`kling-image-4-0`、`volc_seedream_v55`、`sky-gpt-image-2.6-flare`、`sky-gpt-image-2.6-sunburst`、`MiniMax-H3-image`、`MiniMax-H3-image-highspeed`、`sky-gpt-image-2.5-flare`、`sky-gpt-image-2.5-sunburst`、`sensenova-u1-pro`、`sky-nano-banana-2.1`、`qwen-image-3.0-pro`、`qwen-image-3.0`、`ali-youchuan-v82`、`ali-youchuan-v81`、`ali-youchuan-v7`、`ali-youchuan-niji7`、`q3-fast`、`q2-pro`、`volc_seedream_v50_pro`、`wan2.7-image-pro`、`wan2.7-image`、`z-image`、`sensetime`、`q2-fast`、`seko_idx`），最后是视频模型 `seko-video-2.0`。
+
+各模型的能力/价格（档位、比例、张数、参考图上限、背景、画质、积分）在面板「模型与档位」或 `/v1/stats` → `models.image` 里看（`panelImageModel`：`resolutions / default_resolution / backgrounds / qualities / default_quality / prices`），逐模型说明见 [`docs/upstream/seko-image-models.md`](docs/upstream/seko-image-models.md)。
 
 ### 2.4 `GET /healthz`
 
@@ -429,7 +436,9 @@ go test ./...     # ~4s：图片 size/别名/积分表/多图终态 + 真实加�
 | 视频 · 首帧 / 首尾帧 / 视频编辑 / 视频延长 | ❌ 未实现：`gen-video` 请求体仅静态还原（见 `docs/upstream/seko-video-api.md` §5），需先打通「图片→画布节点」 |
 | 视频 · 参考图（图生视频 / 多参） | ❌ 未取证：`referenceNodes[]` 需要先上传素材并拿到 `nodeId`；现在显式 400 |
 | 视频 · 1080p / 2k | ❌ 需付费会员（`minMembershipLevel=BASIC`），当前账号 FREE，接口 400 |
-| 图生图 / 多图生图（`image`） | ✅ v0.5.4：上传 OSS → 建画布节点 → `refNodeIds`；最多 14 张（`maxReferenceCount`），JPEG / PNG / WebP，单张 ≤ 7 MiB，支持 data URL / http(s) URL / 裸 base64 |
+| 图生图 / 多图生图（`image`） | ✅ v0.5.4：上传 OSS → 建画布节点 → `refNodeIds`；张数上限按模型 `maxReferenceCount`（NB3 14 张，`qwen-image-3.0` 3 张，`MiniMax-H3-*` 16 张…），JPEG / PNG / WebP，单张 ≤ 7 MiB，支持 data URL / http(s) URL / 裸 base64 |
+| 图片模型全表（32 个） | ✅ v0.5.13：`image_models.go` 收录 `stories/settings.imageModels` 全部 32 个（含 `auto` → `seko-auto`）；按模型校验档位 / 比例 / 张数 / Prompt 长度 / 参考图 / 背景 / 画质，能力缺失 → 显式 400 |
+| 画质档（`quality`） | ✅ v0.5.13：`imageQuality` 1..5（low/medium/high/xhigh/max），仅 5 个质量模型支持（G2 三档；G2.5/G2.6 flare/sunburst 五档）；定价按 档位×画质；其余模型传 `quality` → 400 |
 | `mask`（蒙版重绘） | ❌ NB3 `gen-image` 没有 mask 参数（重绘是另一个 edit-tool 模型）；显式 400 |
 | `background=transparent`（透明背景） | ✅/⚠️ 出 PNG RGBA（带 alpha）；实测 1:1·1K 成功（15s / 1 分 / 1024×1024）；曾有一次 3:4·1K + `b64_json` 被上游判 `TIMEOUT`（扣 1 分不退）。`opaque` 出 JPEG RGB（保留不透明背景）。详细对照见 §2.1「背景三档」 |
 | 视频任务表（`/v1/videos`） | ⚠️ 内存态（重启丢列表）；`id` 即上游 `nodeId`，记录本身在上游保留 |
@@ -457,7 +466,9 @@ main.go        入口：-config、wasm 自检、HTTP 服务
 config.go      配置 + 环境变量
 crypto.go      wazero 跑官方 wasm：wasm-bindgen wbg 宿主胶水（对象堆/Uint8Array/getRandomValues/location）
 seko.go        上游客户端：加密请求/解密响应、积分、画布列表、gen-image、multi-ref-video、节点 detail
-models.go      图片模型注册表 + size 语法纯函数（比例/档位/像素吸附、n、background、积分表）
+models.go      模型注册表类型（ModelDef）+ size / quality / background 语义纯函数（比例/档位/像素吸附、n、积分表）
+image_models.go 图片模型全表（32 个，来自站点 stories/settings imageModels：能力 + 价格 + 别名）
+image_models_test.go 图片模型全表零计费测试（注册表完整性 / 模型默认档位 / n / quality / 价格 / HTTP 校验）
 video.go       视频模型注册表 + /v1/videos 三个 handler + 任务表（内存态）
 ark_protocol.go  方舟协议纯转换层：请求校验 / 弱校验后缀剥离 / 上游映射 / 六态归一 / 白名单渲染
 ark_store.go     方舟任务文件库（原子写、跨实例可读）+ API Key 指纹（HMAC）
@@ -480,7 +491,8 @@ p1_test.go     P1 加固测试（保留期 / 面板 Basic Auth / 限流 / 等待
 api.go         HTTP handler：/v1/images/generations、/v1/models、/healthz、错误映射、图片尺寸探测
 errors.go      方舟错误信封
 assets/seko_wasm_20260909123627_bg.wasm   站点 wasm（sha256 3392ea1d…76cfb，137,513 B）
-docs/upstream/seko-nb3-api.md             图片接口逆向记录
+docs/upstream/seko-nb3-api.md             图片接口逆向记录（NB3 链路）
+docs/upstream/seko-image-models.md        图片模型全表逆向记录（32 个模型 / 画质档 / 价格表 / 促销）
 docs/upstream/seko-video-api.md           视频接口逆向记录
 docs/upstream/seko-daily-login.md         每日登录积分接口逆向记录（taskType=login）
 docs/ark-protocol.md                      方舟协议面：映射 / 降级矩阵 / 状态机 / 错误表 / 未做清单
@@ -515,12 +527,12 @@ v0.5.10 起对齐 miora2api 面板的账号运维 / 积分流水 / 模型重定�
 | 分组 | 视图 | 内容 |
 |---|---|---|
 | 运营 | 账号池 `#accounts` | 7 张统计卡（账号总数 / 可用 / 已禁用 / 可用积分 / 已用积分 / 今日签到 已领·启用中 / 并发）；告警条 pills（签到失败 / 余额查询失败 / 未配置画布 / 今日待领取 / 已禁用）；工具栏：搜索（名称·uid·昵称·画布·错误）+ 筛选 chips（全部/可用/今日已领/待领取/异常/已禁用）+ 排序（异常优先/积分高低/今日未领在前/账号名）；表格：账号（uid·JWT 昵称·token 长度·cid 掩码、面板账号带「面板」标签）、状态、积分余额+同步标签+每日签到、画布、并发、行内操作（查余额 / 领积分 / 禁用·启用 / 删除仅面板账号）；表头「对账」（= 领今日积分 + 刷新全部余额）、「刷新余额」；顶栏「添加账号」弹窗（手动导入，先向上游探活） |
-| 运营 | 生成调试 `#generate` | 浏览器**直接带 API Key** 调 `/v1/images/generations`（同步；可选参考图：文件多选 → data URL 或粘贴 URL，走图生图 / 多图生图）或 `/v1/videos`（异步：提交 → 查询 → 下载），展示请求与响应；密钥只存本浏览器（可选 localStorage），不经过面板接口 |
+| 运营 | 生成调试 `#generate` | 浏览器**直接带 API Key** 调 `/v1/images/generations`（同步；模型下拉 = 32 个图片模型；档位/张数/画质/背景按所选模型动态给出可选值与分价；可选参考图：文件多选 → data URL 或粘贴 URL，走图生图 / 多图生图）或 `/v1/videos`（异步：提交 → 查询 → 下载），展示请求与响应；密钥只存本浏览器（可选 localStorage），不经过面板接口 |
 | 运营 | 任务与产物 `#tasks` | 方舟协议面（持久化）+ `/v1/videos`（内存）最近 100 条任务、积分（实扣/预估）、详情弹窗；转存视频与本次进程内生图产物画廊 |
 | 观测 | 总览 `#overview` | 积分合计、任务状态、按模型用量、系统状态（版本、运行时长、配置摘要、促销窗口） |
 | 观测 | 用量与成本 `#usage` | 实扣/预估积分、图片生成次数、估算 token；成本矩阵（来源 × 模型 × 档位）、同步生图记录、**余额流水**（每次观测到余额变化留痕：init/refresh/claim + 入账/消耗汇总）、**积分流水**（上游官方积分明细，按账号选择、按需查询，不进 30s 轮询）、计费口径说明 |
 | 观测 | 错误与日志 `#errors` | 成功率、按业务码 / HTTP 状态 / 端点聚合、请求日志（最近 200 条展示，内存环 500 条，可过滤） |
-| 配置 | 模型与档位 `#models` | **模型重定向**（from → to 规则表：添加 / 删除，即改即生效）、`seko-nb3` 档位促销/原价、`seko-video-2.0` 档位单价与会员要求、促销窗口 |
+| 配置 | 模型与档位 `#models` | **模型重定向**（from → to 规则表：添加 / 删除，即改即生效）、**图片模型（32 个）**：搜索 + 能力筛选 chips（标准生图 / 支持参考图 / 画质分档 / 背景可选 / 仅多张）+ 紧凑表格（档位·比例·张数·能力·现价），行内「详情」弹窗展示全部能力与价格矩阵（档位 × 画质）；`seko-video-2.0` 档位单价与会员要求、促销窗口 |
 | 配置 | 运行配置 `#config` | 只读运行配置快照（`/admin/config`）、**环境变量**（`SEKO2API_*`，疑似凭据的值隐藏）、面板数据端点、接口端点速查、运行备忘 |
 
 数据端点（只读，不要求 API Key；配置 `panel_auth` 后与 `/panel` 一样需要 Basic Auth 登录）：
@@ -544,7 +556,7 @@ v0.5.10 起对齐 miora2api 面板的账号运维 / 积分流水 / 模型重定�
 | `GET /admin/model-redirect` | 模型重定向规则 `{redirect, targets}` |
 | `PUT /admin/model-redirect` | 整表替换 `{redirect:[{from,to}]}`（归一化 + `to` 必须是已知模型，校验失败 400 不生效；即时生效） |
 
-`accounts[]` 视图（`/v1/stats`）在 v0.5.9 的每日签到字段之外新增：`source`（`config` | `panel`）、`disabled`、`usable`（启用且无余额/签到错误）；`/healthz` 账号项新增 `disabled`；`/admin/config` 新增 `daily_login_auto` 与 `env`（`SEKO2API_*` 环境变量，疑似凭据的值显示「已设置（隐藏）」）。
+`models.image[]`（`/v1/stats`）在 v0.5.13 新增：`desc / standard / resolutions / default_resolution / backgrounds / qualities / default_quality`，`prices[]` 增加 `quality / quality_id`（质量模型为 档位 × 画质 多行）。`accounts[]` 视图（`/v1/stats`）在 v0.5.9 的每日签到字段之外新增：`source`（`config` | `panel`）、`disabled`、`usable`（启用且无余额/签到错误）；`/healthz` 账号项新增 `disabled`；`/admin/config` 新增 `daily_login_auto` 与 `env`（`SEKO2API_*` 环境变量，疑似凭据的值显示「已设置（隐藏）」）。
 
 设计约束（对抗审查要点）：
 

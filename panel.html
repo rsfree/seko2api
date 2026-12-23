@@ -174,6 +174,10 @@ table.acc tbody tr.dis { opacity:.55; }
 table.acc tbody tr.dis:hover { opacity:1; }
 table.acc .c-acts { width:1px; white-space:nowrap; text-align:right; }
 table.acc td.acts { white-space:normal; text-align:right; min-width:96px; }
+table.acc.mi { min-width:0; }
+table.acc.mi th, table.acc.mi td { padding-left:7px; padding-right:7px; }
+table.acc.mi .who .nm { max-width:168px; }
+table.acc.mi .who .id { max-width:168px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 table.acc td.acts button { padding:3.5px 7px; font-size:12px; margin:1px 0 1px 4px; }
 .who .nm { font-weight:550; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:220px; }
 .who .id { font-family:var(--mono); font-size:11px; color:var(--ink-3); margin-top:1px; }
@@ -392,7 +396,7 @@ ul.notes code { font-size:11.5px; background:var(--surface-2); padding:1px 5px; 
 
     <!-- ═════════════ 生成调试 ═════════════ -->
     <section class="view" id="view-generate" hidden>
-      <div class="warn-box">真实计费：图片按张扣积分（<code>seko-nb3</code> 促销期 1K=1 / 2K=2 / 4K=4；参考图与文生图同价，实测 1K 单图/双图均扣 1 分），视频按秒扣积分（480p=1/秒、720p=2/秒）。下面的请求直接发往本服务 <code>/v1/*</code> 接口，使用你填写的 API Key，消耗对应账号的积分。</div>
+      <div class="warn-box">真实计费：图片按张扣积分（<code>seko-nb3</code> 原价 1K=4 / 2K=5 / 4K=10，画质模型按 quality 分档，其余 31 个模型见「模型与档位」；参考图与文生图同价），视频按秒扣积分（480p=1/秒、720p=2/秒）。下面的请求直接发往本服务 <code>/v1/*</code> 接口，使用你填写的 API Key，消耗对应账号的积分。</div>
       <div class="grid2">
         <div class="box">
           <header><h3>提交生成</h3><span class="grow"></span><span class="note" id="genBalanceNote"></span></header>
@@ -411,17 +415,11 @@ ul.notes code { font-size:11.5px; background:var(--surface-2); padding:1px 5px; 
                 <div class="fld-inline" style="min-width:95px"><label for="gIRatio">比例</label><select id="gIRatio"></select></div>
                 <div class="fld-inline" style="min-width:150px"><label for="gIRes">档位</label><select id="gIRes"></select></div>
                 <div class="fld-inline" style="min-width:85px"><label for="gIN">张数</label><select id="gIN"></select></div>
-                <div class="fld-inline" style="min-width:140px"><label for="gIBg">背景</label>
-                  <select id="gIBg">
-                    <option value="">默认（不传）</option>
-                    <option value="auto">auto</option>
-                    <option value="opaque">opaque（保留背景）</option>
-                    <option value="transparent">transparent（透明）</option>
-                  </select>
-                </div>
+                <div class="fld-inline" id="gIQualityWrap" style="min-width:150px;display:none"><label for="gIQuality">画质</label><select id="gIQuality"></select></div>
+                <div class="fld-inline" style="min-width:150px"><label for="gIBg">背景</label><select id="gIBg"></select></div>
               </div>
               <div class="fld-inline" style="margin-bottom:12px">
-                <label for="gRefFiles">参考图（可选 · 图生图 / 多图生图：最多 14 张 JPEG / PNG / WebP，单张 ≤ 7MB；不选 = 纯文生图）</label>
+                <label for="gRefFiles" id="gRefLabel">参考图（可选 · 图生图 / 多图生图：最多 14 张 JPEG / PNG / WebP，单张 ≤ 7MB；不选 = 纯文生图）</label>
                 <div class="inline" style="flex-wrap:wrap">
                   <input id="gRefFiles" type="file" accept="image/jpeg,image/png,image/webp" multiple style="flex:1;min-width:220px;padding:5px 8px">
                   <button class="xs" id="gRefClear" type="button">清空参考图</button>
@@ -669,7 +667,35 @@ ul.notes code { font-size:11.5px; background:var(--surface-2); padding:1px 5px; 
           </div>
         </div>
       </div>
-      <div id="modelImgBox"></div>
+      <div class="box">
+        <header>
+          <h3>图片模型 <span class="hint">来自站点 stories/settings imageModels · <span id="miCount">-</span> · 点「详情」看能力与价格矩阵</span></h3>
+          <span class="grow"></span>
+          <span class="note" id="miNote"></span>
+        </header>
+        <div class="toolbar">
+          <div class="search">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.4"/><path d="M10.4 10.4L14 14"/></svg>
+            <input id="miQ" type="search" placeholder="搜索模型 id / 中文名 / 上游 code / 别名…" autocomplete="off" aria-label="搜索图片模型">
+          </div>
+          <div class="chips" id="miChips">
+            <button class="chip on" data-chip="all" type="button">全部</button>
+            <button class="chip" data-chip="standard" type="button">标准生图</button>
+            <button class="chip" data-chip="ref" type="button">支持参考图</button>
+            <button class="chip" data-chip="quality" type="button">画质分档</button>
+            <button class="chip" data-chip="bg" type="button">背景可选</button>
+            <button class="chip" data-chip="multi" type="button">仅多张</button>
+          </div>
+        </div>
+        <div class="tbl-wrap">
+          <table class="acc mi">
+            <thead><tr>
+              <th>模型（id · 中文名）</th><th>档位 / 比例</th><th>张数</th><th>能力</th><th title="默认画质的单张积分；画质分档模型点详情看矩阵">现价（分/张）</th><th class="c-acts">操作</th>
+            </tr></thead>
+            <tbody id="modelBody"><tr><td colspan="6"><div class="empty">加载中…</div></td></tr></tbody>
+          </table>
+        </div>
+      </div>
       <div id="modelVidBox"></div>
       <div class="box">
         <header><h3>促销与计费口径</h3><span class="grow"></span><span class="note" id="promoNote"></span></header>
@@ -869,6 +895,7 @@ const S = {
   lastUpd: 0, online: false, lastVideoId: '',
   genRefs: [], // 参考图：{name, dataUrl}
   accQ: '', accChip: 'all', accSort: 'default', // 账号池：搜索 / 筛选 / 排序
+  miQ: '', miChip: 'all', // 模型与档位：图片模型搜索 / 能力筛选
   pointsHist: null, // /admin/points/history（余额流水）
   pointsLogs: null, plAccount: '', // /admin/points/logs（上游积分流水）
   mr: null, // /admin/model-redirect（模型重定向）
@@ -1140,8 +1167,37 @@ function renderGenerate(){
   fillSelect($('gVModel'), ms.video.map(m => ({ value: m.name, label: m.name + ' · ' + m.display_name })), true);
   const im = imgModel();
   fillSelect($('gIRatio'), (im.ratios || []).map(r => ({ value: r, label: r })), true);
-  fillSelect($('gIRes'), (im.prices || []).map(p => ({ value: p.res, label: p.res + ' · ' + p.current_points + ' 分/张' })), true);
+  const resOpts = (im.resolutions || []).map(r => {
+    const p = miDefaultPrice(im, r);
+    const dq = (im.qualities || []).length ? ('（默认画质 ' + im.default_quality + '）') : '';
+    return { value: r, label: r + (r === im.default_resolution ? '（默认）' : '') + ' · ' + (p == null ? '—' : p + ' 分/张' + dq) };
+  });
+  fillSelect($('gIRes'), resOpts, true);
   fillSelect($('gIN'), (im.counts || [1]).map(n => ({ value: String(n), label: n + ' 张' })), true);
+  // 画质（仅 supportImageQuality 非空的模型）：选项价按当前档位 × 画质计算
+  const hasQ = (im.qualities || []).length > 0;
+  $('gIQualityWrap').style.display = hasQ ? '' : 'none';
+  if (hasQ) {
+    const curRes = $('gIRes').value || im.default_resolution;
+    const qOpts = (im.qualities || []).map(q => {
+      const row = (im.prices || []).find(x => x.res === curRes && x.quality === q);
+      return { value: q, label: q + (q === im.default_quality ? '（默认）' : '') + ' · ' + (row ? row.current_points + ' 分' : '—') };
+    });
+    fillSelect($('gIQuality'), qOpts, true);
+  } else {
+    $('gIQuality').innerHTML = '';
+  }
+  // 背景：仅 supportImageBackgroundType 非空的模型可选；其余禁用并提示
+  const bgNames = { auto: 'auto（自动）', opaque: 'opaque（保留背景）', transparent: 'transparent（透明）' };
+  const bgs = im.backgrounds || [];
+  if (bgs.length) {
+    fillSelect($('gIBg'), [{ value: '', label: '默认（不传）' }].concat(bgs.map(b => ({ value: b, label: bgNames[b] || b }))), true);
+  } else {
+    fillSelect($('gIBg'), [{ value: '', label: '该模型不支持背景参数', disabled: true }], false);
+  }
+  $('gRefLabel').textContent = (im.max_refs > 0)
+    ? ('参考图（可选 · 图生图 / 多图生图：最多 ' + im.max_refs + ' 张 JPEG / PNG / WebP，单张 ≤ 7MB；不选 = 纯文生图）')
+    : ('参考图（' + im.name + ' maxReferenceCount=0：该模型不支持参考图，传 image 会 400；不选 = 纯文生图）');
 
   const vm = vidModel();
   if (vm) {
@@ -1216,12 +1272,17 @@ async function sendGenerate(){
     };
     const bg = $('gIBg').value;
     if (bg) payload.background = bg;
+    if ($('gIQualityWrap').style.display !== 'none') {
+      const q = $('gIQuality').value;
+      if (q) payload.quality = q;
+    }
     const refs = S.genRefs.map(r => r.dataUrl).concat(
       $('gRefUrls').value.split(/[\s,]+/).map(s => s.trim()).filter(Boolean)
     );
     if (refs.length) {
       const im = imgModel();
-      const max = (im && im.max_refs) || 14;
+      const max = (im && im.max_refs != null) ? im.max_refs : 14;
+      if (max <= 0) { toast('该模型不支持参考图（' + im.name + ' maxReferenceCount=0）', 'warn'); return; }
       if (refs.length > max) { toast('参考图最多 ' + max + ' 张（当前 ' + refs.length + ' 张）', 'warn'); return; }
       payload.image = refs;
     }
@@ -1613,7 +1674,10 @@ function renderModelRedirect(){
   if (!mr) return;
   const rules = mr.redirect || [];
   $('mrNote').textContent = rules.length ? (rules.length + ' 条规则 · 即时生效') : '未配置规则';
-  if (mr.targets && mr.targets.length) $('mrTargets').textContent = mr.targets.join(' / ');
+  if (mr.targets && mr.targets.length) {
+    $('mrTargets').textContent = mr.targets.slice(0, 3).join(' / ') + ' … 共 ' + mr.targets.length + ' 个';
+    $('mrTargets').title = mr.targets.join(' / ');
+  }
   $('mrList').innerHTML = rules.length
     ? '<div class="tbl-wrap"><table class="acc" style="min-width:0"><thead><tr><th>请求模型 from</th><th></th><th>上游模型 to</th><th class="c-acts">操作</th></tr></thead><tbody>' +
       rules.map((r, i) =>
@@ -1635,27 +1699,118 @@ async function saveModelRedirect(list, okMsg){
 }
 
 // ── 模型与档位 ────────────────────────────────────────
+// 图片模型列表（32 个）：搜索 + 能力筛选 + 紧凑表格；行内「详情」弹窗看能力与价格矩阵（res × 画质）。
+function miFiltered(){
+  const list = (S.stats.models.image || []);
+  const q = S.miQ.trim().toLowerCase();
+  const chip = S.miChip;
+  return list.filter(m => {
+    if (chip === 'standard' && !m.standard) return false;
+    if (chip === 'ref' && !(m.max_refs > 0)) return false;
+    if (chip === 'quality' && !(m.qualities || []).length) return false;
+    if (chip === 'bg' && !(m.backgrounds || []).length) return false;
+    if (chip === 'multi' && !((m.counts || []).length === 1 && m.counts[0] !== 1)) return false;
+    if (q) {
+      const hay = [m.name, m.display_name, m.upstream, (m.aliases || []).join(' '), m.desc || ''].join(' ').toLowerCase();
+      if (hay.indexOf(q) < 0) return false;
+    }
+    return true;
+  });
+}
+
+// 该模型指定档位下的「默认画质」单张价（非质量模型 = 唯一价）
+function miDefaultPrice(m, res){
+  const rows = (m.prices || []).filter(p => p.res === res);
+  if (!rows.length) return null;
+  const dq = m.default_quality;
+  const hit = rows.find(p => p.quality === dq) || rows.find(p => !p.quality) || rows[0];
+  return hit ? hit.current_points : null;
+}
+
+function renderImageModels(){
+  const all = (S.stats.models.image || []);
+  const rows = miFiltered();
+  $('miCount').textContent = rows.length + ' / ' + all.length + ' 个模型';
+  $('miNote').textContent = '标准生图 ' + all.filter(m => m.standard).length + ' · 支持参考图 ' + all.filter(m => m.max_refs > 0).length + ' · 画质分档 ' + all.filter(m => (m.qualities || []).length).length;
+  $('modelBody').innerHTML = rows.length ? rows.map(m => {
+    const defRes = m.default_resolution || (m.resolutions || [])[0] || '';
+    const res = (m.resolutions || []).map(r => r === defRes ? '<b>' + esc(r) + '</b>' : esc(r)).join(' / ');
+    const ratios = (m.ratios || []).join(' ');
+    const counts = (m.counts || []).join('/');
+    const onlyMulti = (m.counts || []).length && !(m.counts || []).includes(1);
+    const cap = [];
+    cap.push(m.max_refs > 0 ? tag('参考≤' + m.max_refs, 'mute') : '<span class="of">无参考图</span>');
+    if ((m.backgrounds || []).length) cap.push(tag('背景' + m.backgrounds.length + '档', 'mute'));
+    if ((m.qualities || []).length) cap.push(tag('画质' + m.qualities.length + '档', 'accent'));
+    const prices = (m.resolutions || []).map(r => {
+      const p = miDefaultPrice(m, r);
+      return p == null ? '' : (esc(r) + ' <b>' + p + '</b>');
+    }).filter(Boolean).join(' · ');
+    return '<tr>' +
+      '<td><div class="who"><div class="nm">' + esc(m.name) +
+        ((m.qualities || []).length ? ' ' + tag('画质', 'accent') : '') +
+        (m.standard ? '' : ' ' + tag('多格/短剧', 'mute')) + '</div>' +
+        '<div class="id">' + esc(m.display_name) + (m.desc ? ' · ' + esc(m.desc) : '') + '</div></div></td>' +
+      '<td class="num" style="white-space:nowrap">' + res + '<div class="cell-sub" title="' + esc(ratios) + '">默认 ' + esc(defRes) + ' · 比例 ' + (m.ratios || []).length + ' 种</div></td>' +
+      '<td class="num" style="white-space:nowrap">' + esc(counts) + (onlyMulti ? '<div class="cell-sub">' + tag('需 n=4', 'warn') + '</div>' : '') + '</td>' +
+      '<td style="white-space:nowrap">' + cap.join(' ') + '</td>' +
+      '<td class="num" style="font-size:12px;white-space:nowrap">' + prices + '</td>' +
+      '<td class="acts"><button class="xs" type="button" data-act="model-detail" data-name="' + esc(m.name) + '">详情</button></td>' +
+    '</tr>';
+  }).join('') : '<tr><td colspan="6"><div class="empty">没有匹配的模型</div></td></tr>';
+}
+
+// 模型详情弹窗：能力 kv + 价格矩阵（档位 × 画质；非画质模型单列）
+function openModelDetail(name){
+  const m = (S.stats.models.image || []).find(x => x.name === name);
+  if (!m) return;
+  $('modalTitle').textContent = '图片模型 · ' + m.name;
+  const kv = [
+    ['对外 id', m.name],
+    ['中文名', m.display_name],
+    ['上游 code', m.upstream],
+    ['说明', m.desc || '—'],
+    ['别名（大小写不敏感）', (m.aliases || []).join(', ') || '—'],
+    ['站点标准生图', m.standard ? '是（标准生图下拉可见）' : '否（仅短剧 / 多格等专用模式）'],
+    ['档位', (m.resolutions || []).join(' / ') + ' · 默认 ' + (m.default_resolution || '—')],
+    ['比例', (m.ratios || []).join(' / ') || '—'],
+    ['张数（n）', (m.counts || []).join(' / ') + ((m.counts || []).length && !(m.counts || []).includes(1) ? '（不支持单张：n 必填）' : '')],
+    ['Prompt 长度', m.prompt_min + ' ~ ' + m.prompt_max + ' 字符'],
+    ['参考图（image 字段）', m.max_refs > 0 ? (m.max_refs + ' 张 · data URL / http(s) URL / 裸 base64 · JPEG/PNG/WebP · 单张 ≤ 7 MiB') : '不支持（传 image → 400）'],
+    ['背景（background）', (m.backgrounds || []).length ? ((m.backgrounds || []).join(' / ') + '（缺省 = 不传，模型默认 auto）') : '不支持（传 background → 400）'],
+    ['画质（quality）', (m.qualities || []).length ? ((m.qualities || []).join(' / ') + ' · 默认 ' + (m.default_quality || '—')) : '不支持（传 quality → 400）'],
+  ];
+  let matrix = '';
+  if ((m.qualities || []).length) {
+    const ths = (m.qualities || []).map(q => '<th>' + esc(q) + (q === m.default_quality ? '（默认）' : '') + '</th>').join('');
+    const rows = (m.resolutions || []).map(r => {
+      const tds = (m.qualities || []).map(q => {
+        const p = (m.prices || []).find(x => x.res === r && x.quality === q);
+        return '<td class="num">' + (p ? '<b>' + p.current_points + '</b>' : '—') + '</td>';
+      }).join('');
+      return '<tr><td class="num">' + esc(r) + (r === m.default_resolution ? '（默认）' : '') + '</td>' + tds + '</tr>';
+    }).join('');
+    matrix = '<table class="acc" style="min-width:0"><thead><tr><th>档位 \\ 画质（分 / 张）</th>' + ths + '</tr></thead><tbody>' + rows + '</tbody></table>';
+  } else {
+    const rows = (m.resolutions || []).map(r => {
+      const p = (m.prices || []).find(x => x.res === r);
+      if (!p) return '';
+      const promo = p.promo_points ? (' · 历史促销 ' + p.promo_points + '（已过期）') : '';
+      return '<tr><td class="num">' + esc(r) + (r === m.default_resolution ? '（默认）' : '') + '</td><td class="num">' + p.list_points + '</td><td class="num"><b>' + p.current_points + '</b>' + esc(promo) + '</td></tr>';
+    }).join('');
+    matrix = '<table class="acc" style="min-width:0"><thead><tr><th>档位</th><th>原价（分 / 张）</th><th>当前生效</th></tr></thead><tbody>' + rows + '</tbody></table>';
+  }
+  $('modalBody').innerHTML =
+    '<table class="kv plain">' + kv.map(x => '<tr><td>' + esc(x[0]) + '</td><td>' + esc(x[1]) + '</td></tr>').join('') + '</table>' +
+    '<div class="tbl-wrap" style="margin-top:12px">' + matrix + '</div>' +
+    '<div class="note" style="margin-top:10px">size 写法：<code>2K|16:9</code>、<code>16:9</code>、<code>4K</code> 或 <code>1024x1024</code>；缺省 = 1:1 · 模型默认档位。单张积分 = 档位 × 画质（若有）的价格，实际以响应 <code>usage.points</code>（上游 deductPoints）为准。</div>';
+  $('modal').hidden = false;
+}
+
 function renderModels(){
   const st = S.stats;
   renderModelRedirect();
-  $('modelImgBox').innerHTML = (st.models.image || []).map(m =>
-    '<div class="box">' +
-    '<header><h3>' + esc(m.name) + ' <span class="hint">' + esc(m.display_name) + ' · ' + esc(m.upstream) + '</span></h3><span class="grow"></span>' + tag(m.family || 'image', 'accent') + '</header>' +
-    '<div class="pad">' +
-    '<table class="kv plain">' +
-    '<tr><td>别名（大小写不敏感）</td><td>' + esc((m.aliases || []).join(', ') || '—') + '</td></tr>' +
-    '<tr><td>支持比例</td><td>' + esc((m.ratios || []).join(' / ')) + '</td></tr>' +
-    '<tr><td>支持张数（n）</td><td>' + esc((m.counts || []).join(' / ')) + '</td></tr>' +
-    '<tr><td>Prompt 长度</td><td>' + m.prompt_min + ' ~ ' + m.prompt_max + ' 字符</td></tr>' +
-    '<tr><td>参考图上限</td><td>' + m.max_refs + ' 张（<code>image</code> 字段：data URL / http(s) URL / 裸 base64，JPEG·PNG·WebP，单张 ≤ 7 MiB；单张 = 图生图，多张 = 多图生图；<code>mask</code> 不支持）</td></tr>' +
-    '</table>' +
-    '<div class="tbl-wrap" style="margin-top:10px"><table class="acc" style="min-width:0">' +
-    '<thead><tr><th>档位</th><th>上游 type</th><th>促销价</th><th>原价</th><th>当前生效</th></tr></thead><tbody>' +
-    (m.prices || []).map(pr => '<tr><td>' + esc(pr.res) + '</td><td class="num">' + pr.type + '</td><td class="num">' + pr.promo_points + '</td><td class="num">' + pr.list_points + '</td><td class="num"><b>' + pr.current_points + '</b> 分 / 张</td></tr>').join('') +
-    '</tbody></table></div>' +
-    '<div class="note" style="margin-top:8px">size 写法：<code>2K|16:9</code>、<code>16:9</code>、<code>4K</code> 或 <code>1024x1024</code>（像素吸附到最近比例 + 档位，响应里用 size / size_applied 回显实际像素）。</div>' +
-    '</div></div>'
-  ).join('');
+  renderImageModels();
 
   $('modelVidBox').innerHTML = (st.models.video || []).map(m =>
     '<div class="box">' +
@@ -1682,7 +1837,7 @@ function renderModels(){
     ['促销窗口', p.window_label],
     ['截止时刻', p.ends_at_text],
     ['剩余时间', p.active ? fmtDur(p.remaining_s) : '—'],
-    ['生效规则', 'seko-nb3 单张积分 = PointsFor(resolutionType)：促销期内取促销价，过期回退目录原价'],
+    ['生效规则', 'seko-nb3 单张积分 = PointsFor(resolutionType, quality)：促销期内取促销价，过期回退目录原价；其余 31 个图片模型无促销（现价 = pointConsumption 原价）'],
   ];
   $('promoKv').innerHTML = kv.map(x => '<tr><td>' + esc(x[0]) + '</td><td>' + esc(x[1]) + '</td></tr>').join('');
 }
@@ -1735,6 +1890,7 @@ document.addEventListener('click', async (ev) => {
   const chip = ev.target.closest('.chip');
   if (chip) {
     if (chip.parentElement && chip.parentElement.id === 'accChips') { S.accChip = chip.dataset.chip; setChip('accChips', 'chip', S.accChip); renderAccounts(); return; }
+    if (chip.parentElement && chip.parentElement.id === 'miChips') { S.miChip = chip.dataset.chip; setChip('miChips', 'chip', S.miChip); renderImageModels(); return; }
     if (chip.parentElement && chip.parentElement.id === 'taskChips') { S.taskChip = chip.dataset.chip; setChip('taskChips', 'chip', S.taskChip); renderTasks(); return; }
     if (chip.parentElement && chip.parentElement.id === 'mediaChips') { S.mediaChip = chip.dataset.chip; setChip('mediaChips', 'chip', S.mediaChip); renderTasks(); return; }
     if (chip.parentElement && chip.parentElement.id === 'logChips') { S.logChip = chip.dataset.chip; setChip('logChips', 'chip', S.logChip); renderErrors(); return; }
@@ -1798,6 +1954,8 @@ document.addEventListener('click', async (ev) => {
       toast('删除失败：' + e.message, 'bad');
       btn.disabled = false;
     }
+  } else if (act === 'model-detail') {
+    openModelDetail(btn.dataset.name);
   } else if (act === 'task-detail') {
     openTaskDetail(btn.dataset.id);
   }
@@ -1897,7 +2055,10 @@ $('btnTheme').addEventListener('click', () => {
 
 $('gType').addEventListener('change', () => renderGenerate());
 $('gIModel').addEventListener('change', () => renderGenerate());
+$('gIRes').addEventListener('change', () => renderGenerate());
+$('gIQuality').addEventListener('change', () => renderGenerate());
 $('gVModel').addEventListener('change', () => renderGenerate());
+$('miQ').addEventListener('input', (ev) => { S.miQ = ev.target.value; renderImageModels(); });
 $('gKeyToggle').addEventListener('click', () => {
   const k = $('gKey'); const show = k.type === 'password';
   k.type = show ? 'text' : 'password';

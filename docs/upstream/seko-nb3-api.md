@@ -252,6 +252,9 @@ wasm 内部（Rust 编译，`aes-0.8.4` + `rsa-0.9.9` + `base64-0.22.1` + `num-b
 
 ## 5. 模型与计费（stories/settings 解密值）
 
+> 2026-12-23 补充：`settings.imageModels` 里共有 **32 个图片模型**（含 `auto`），全表 / 画质档 / 价格表见 [`seko-image-models.md`](./seko-image-models.md)。
+> 本节只保留最初的 `sky-nano-banana-3`（NB3）元数据与促销记录。
+
 `sky-nano-banana-3`（全能图片 NB 3）元数据：
 
 | 字段 | 值 |

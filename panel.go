@@ -814,23 +814,32 @@ func artifactViews(arkTasks []*ArkTask, images []imageGenRecord) ([]artifactView
 type panelImagePrice struct {
 	Res           string `json:"res"`
 	Type          int    `json:"type"`
-	PromoPoints   int    `json:"promo_points"`
-	ListPoints    int    `json:"list_points"`
-	CurrentPoints int    `json:"current_points"`
+	Quality       string `json:"quality,omitempty"` // 画质档名（仅支持画质的模型有值；空 = 该模型不分画质档）
+	QualityID     int    `json:"quality_id,omitempty"`
+	PromoPoints   int    `json:"promo_points"`   // 历史促销价（NB3 限时25折，已过期）
+	ListPoints    int    `json:"list_points"`    // 目录原价
+	CurrentPoints int    `json:"current_points"` // 当前生效价
 }
 
 type panelImageModel struct {
-	Name        string            `json:"name"`
-	DisplayName string            `json:"display_name"`
-	Aliases     []string          `json:"aliases"`
-	Upstream    string            `json:"upstream"`
-	Family      string            `json:"family"`
-	PromptMin   int               `json:"prompt_min"`
-	PromptMax   int               `json:"prompt_max"`
-	MaxRefs     int               `json:"max_refs"`
-	Counts      []int             `json:"counts"`
-	Ratios      []string          `json:"ratios"`
-	Prices      []panelImagePrice `json:"prices"`
+	Name              string            `json:"name"`
+	DisplayName       string            `json:"display_name"`
+	Desc              string            `json:"desc,omitempty"`
+	Aliases           []string          `json:"aliases"`
+	Upstream          string            `json:"upstream"`
+	Family            string            `json:"family"`
+	Standard          bool              `json:"standard"` // false = 不进站点标准生图下拉（短剧 / 多格专用）
+	PromptMin         int               `json:"prompt_min"`
+	PromptMax         int               `json:"prompt_max"`
+	MaxRefs           int               `json:"max_refs"`
+	Counts            []int             `json:"counts"`
+	Ratios            []string          `json:"ratios"`
+	Resolutions       []string          `json:"resolutions"`        // 支持的档位名（升序）
+	DefaultResolution string            `json:"default_resolution"` // 默认档位名
+	Backgrounds       []string          `json:"backgrounds"`        // 支持的背景档（["auto","opaque","transparent"]；不支持 = []）
+	Qualities         []string          `json:"qualities"`          // 支持的画质档（["low","medium",…]；不支持 = []）
+	DefaultQuality    string            `json:"default_quality,omitempty"`
+	Prices            []panelImagePrice `json:"prices"` // 非质量模型：每档位一行；质量模型：档位 × 画质
 }
 
 type panelVideoRes struct {
@@ -872,35 +881,65 @@ func ratioNames(ids []int) []string {
 }
 
 func buildPanelModels() panelModels {
-	pm := panelModels{Image: []panelImageModel{}, Video: []panelVideoModel{}}
+	pm := panelModels{Image: make([]panelImageModel, 0, len(Models)), Video: []panelVideoModel{}}
 	for _, m := range Models {
 		im := panelImageModel{
 			Name:        m.Name,
 			DisplayName: m.DisplayName,
+			Desc:        m.Desc,
 			Aliases:     append([]string(nil), m.Aliases...),
 			Upstream:    m.Upstream,
 			Family:      m.Family,
+			Standard:    m.Standard,
 			PromptMin:   m.PromptMin,
 			PromptMax:   m.PromptMax,
 			MaxRefs:     m.MaxRefs,
 			Counts:      append([]int(nil), m.Counts...),
-			Ratios:      ratioNames(m.RatioIDs),
+			Ratios:      m.RatioNames(),
+			Resolutions: m.ResNames(),
+			Backgrounds: []string{},
+			Qualities:   []string{},
 		}
 		if im.Aliases == nil {
 			im.Aliases = []string{}
+		}
+		if def, ok := resByType(m.defaultResType()); ok {
+			im.DefaultResolution = def.Name
+		}
+		for _, bg := range m.Backgrounds {
+			im.Backgrounds = append(im.Backgrounds, bgName(bg))
+		}
+		for _, q := range m.Qualities {
+			im.Qualities = append(im.Qualities, QualityName(q))
+		}
+		if m.SupportsQuality() {
+			im.DefaultQuality = QualityName(m.DefaultQuality)
 		}
 		for _, rt := range m.ResTypes {
 			pr, ok := resByType(rt)
 			if !ok {
 				continue
 			}
-			im.Prices = append(im.Prices, panelImagePrice{
-				Res:           pr.Name,
-				Type:          rt,
-				PromoPoints:   m.PromoPoints[rt],
-				ListPoints:    m.Points[rt],
-				CurrentPoints: m.PointsFor(rt),
-			})
+			if !m.SupportsQuality() {
+				im.Prices = append(im.Prices, panelImagePrice{
+					Res:           pr.Name,
+					Type:          rt,
+					PromoPoints:   m.PromoPoints[rt],
+					ListPoints:    m.Points[rt],
+					CurrentPoints: m.PointsFor(rt, 0),
+				})
+				continue
+			}
+			for _, q := range m.Qualities {
+				im.Prices = append(im.Prices, panelImagePrice{
+					Res:           pr.Name,
+					Type:          rt,
+					Quality:       QualityName(q),
+					QualityID:     q,
+					ListPoints:    m.PointsFor(rt, q),
+					CurrentPoints: m.PointsFor(rt, q),
+				})
+			}
 		}
 		pm.Image = append(pm.Image, im)
 	}
@@ -933,6 +972,19 @@ func buildPanelModels() panelModels {
 		pm.Video = append(pm.Video, vm)
 	}
 	return pm
+}
+
+// bgName 返回 backgroundType id 的名称（1 auto / 2 opaque / 3 transparent）。
+func bgName(id int) string {
+	switch id {
+	case bgAuto:
+		return "auto"
+	case bgOpaque:
+		return "opaque"
+	case bgTransparent:
+		return "transparent"
+	}
+	return fmt.Sprintf("%d", id)
 }
 
 type panelPromo struct {

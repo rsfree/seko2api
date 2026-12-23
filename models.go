@@ -1,19 +1,18 @@
 package main
 
-// models.go — 模型注册表 + size 语义映射（纯函数，无网络/无全局状态）。
+// models.go — 模型注册表类型 + size / quality / background 语义映射（纯函数，无网络/无全局状态）。
 //
 // 取值全部来自对 seko.sensetime.com 的实测（stories/settings 解密结果 + 画布节点底栏报价）：
+//   图片模型全表（32 个，含 auto）见 image_models.go；逐字段来源见 docs/upstream/seko-image-models.md
 //   visionRatios:        9:16=2, 16:9=1, 3:4=4, 4:3=3, 21:9=5, 1:1=6
-//   imageResolutions:    2=1K, 3=2K, 4=3K, 5=4K（NB3 只支持 2/3/5）
+//   imageResolutions:    2=1K, 3=2K, 4=3K, 5=4K（各模型 supportResolutionType 不同）
 //   imageBackgroundTypes: 1=auto, 2=opaque(保留背景), 3=transparent(透明背景)
-//   sky-nano-banana-3:   默认 1K；支持 1K/2K/4K；maxReferenceCount 14；count ∈ {1,2,4}
-//                        原价 1K=4 / 2K=5 / 4K=10 积分；促销「限时25折」1K=1 / 2K=2 / 4K=4
-//                        促销窗口 2026-12-14 20:00:00 ~ 2026-12-22 23:59:59（UTC+8）
+//   imageQualities:      1=low, 2=medium(默认), 3=high, 4=xhigh, 5=max（仅部分模型 supportImageQuality）
+//   sky-nano-banana-3:   对外主名 seko-nb3（默认模型）；历史促销「限时25折」2026-12-14 20:00 ~ 2026-12-22 23:59:59（+08）已结束
 
 import (
 	"fmt"
 	"math"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -58,20 +57,33 @@ var (
 var promoEndAt = time.UnixMilli(1797955199999)
 
 type ModelDef struct {
-	Name        string   // 对外主名，例如 seko-nb3
-	Aliases     []string // 别名（大小写不敏感）
-	Upstream    string   // 站点模型 code，例如 sky-nano-banana-3
-	DisplayName string
-	Family      string // "image"（为后续视频模型留位）
-	RatioIDs    []int
-	ResTypes    []int // 支持的 resolutionType
-	Counts      []int // 支持的一次生成张数
-	PromptMin   int
-	PromptMax   int
-	MaxRefs     int
-	// 促销价与目录原价（按 resolutionType 索引）
+	Name        string   // 对外主名，例如 seko-nb3 / sky-gpt-image-2.6-flare
+	Aliases     []string // 别名（大小写不敏感）；Upstream code 本身也自动可匹配
+	Upstream    string   // 站点模型 code（settings.imageModels[].code）
+	DisplayName string   // 站点 modelName（界面展示名）
+	Desc        string   // 站点 desc（模型卖点一句话）
+	Family      string   // "image"
+	// Standard = 站点 supportStandardImage：false 表示该模型不进标准生图下拉（短剧 / 多格等专用模式）。
+	Standard       bool
+	RatioIDs       []int // 支持的 visionRatioId（升序）
+	ResTypes       []int // 支持的 resolutionType（升序）
+	DefaultResType int   // 默认档位（size 省略或只给比例时使用）
+	Counts         []int // 支持的一次生成张数（supportGenerationLimits）
+	PromptMin      int
+	PromptMax      int
+	MaxRefs        int   // maxReferenceCount；0 = 不接受参考图（image 字段）
+	MaxRefBytes    int64 // maxReferenceImageSizeBytes；0 = 用默认 7 MiB
+	// 背景（supportImageBackgroundType）：空 = 该模型 gen-image 不接受 backgroundType
+	Backgrounds []int
+	DefaultBg   int
+	// 画质（supportImageQuality）：空 = 该模型不接受 imageQuality；非空时默认 DefaultQuality
+	Qualities      []int
+	DefaultQuality int
+	// 价格（单张积分，来自 settings.imageModels[].pointConsumption）
+	Points        map[int]int         // resType → 积分（无画质档模型；质量模型里 imageQuality:null 的兜底条目）
+	QualityPoints map[int]map[int]int // 质量模型：resType → qualityID → 积分
+	// PromoPoints 是历史促销价（NB3「限时25折」；promoEndAt 之后自动失效）。
 	PromoPoints map[int]int
-	Points      map[int]int
 }
 
 func (m *ModelDef) Matches(name string) bool {
@@ -87,8 +99,34 @@ func (m *ModelDef) Matches(name string) bool {
 	return false
 }
 
-// PointsFor 返回当前生效的单张积分消耗（促销期内用促销价）。
-func (m *ModelDef) PointsFor(resType int) int {
+// SupportsQuality 该模型是否支持 imageQuality（画质档）。
+func (m *ModelDef) SupportsQuality() bool { return len(m.Qualities) > 0 }
+
+// SupportsBackground 该模型是否支持 backgroundType（背景档）。
+func (m *ModelDef) SupportsBackground() bool { return len(m.Backgrounds) > 0 }
+
+// EffectiveQuality 返回请求 quality（0 = 未指定）在该模型上实际生效的 qualityID（0 = 不下发 imageQuality）。
+func (m *ModelDef) EffectiveQuality(quality int) int {
+	if !m.SupportsQuality() {
+		return 0
+	}
+	if quality == 0 {
+		return m.DefaultQuality
+	}
+	return quality
+}
+
+// PointsFor 返回单张积分消耗。quality 仅对质量模型有意义（0 = 该模型的默认画质）。
+// 促销期内（NB3 历史促销）优先促销价；质量模型先查 (res, quality) 二级表，缺该画质条目时回退无画质兜底价。
+func (m *ModelDef) PointsFor(resType, quality int) int {
+	if m.SupportsQuality() {
+		q := m.EffectiveQuality(quality)
+		if qs, ok := m.QualityPoints[resType]; ok {
+			if p, ok := qs[q]; ok {
+				return p
+			}
+		}
+	}
 	if p, ok := m.PromoPoints[resType]; ok && time.Now().Before(promoEndAt) {
 		return p
 	}
@@ -98,23 +136,37 @@ func (m *ModelDef) PointsFor(resType int) int {
 	return 0
 }
 
-// Models 是服务对外暴露的模型列表（顺序即 /v1/models 顺序）。
-var Models = []*ModelDef{
-	{
-		Name:        "seko-nb3",
-		Aliases:     []string{"nb3", "nb-3", "nano-banana-3", "sky-nano-banana-3", "nb3-1k", "全能图片 NB 3"},
-		Upstream:    "sky-nano-banana-3",
-		DisplayName: "全能图片 NB 3",
-		Family:      "image",
-		RatioIDs:    []int{1, 2, 3, 4, 5, 6},
-		ResTypes:    []int{2, 3, 5},
-		Counts:      []int{1, 2, 4},
-		PromptMin:   3,
-		PromptMax:   5000,
-		MaxRefs:     14,
-		PromoPoints: map[int]int{2: 1, 3: 2, 5: 4},
-		Points:      map[int]int{2: 4, 3: 5, 5: 10},
-	},
+// ResNames 返回支持的档位名（升序，如 ["1K","2K","4K"]）。
+func (m *ModelDef) ResNames() []string {
+	out := make([]string, 0, len(m.ResTypes))
+	for _, t := range m.ResTypes {
+		if r, ok := resByType(t); ok {
+			out = append(out, r.Name)
+		}
+	}
+	return out
+}
+
+// RatioNames 返回支持的比例名（按 RatioIDs 顺序）。
+func (m *ModelDef) RatioNames() []string {
+	out := make([]string, 0, len(m.RatioIDs))
+	for _, id := range m.RatioIDs {
+		if r, ok := ratioByID(id); ok {
+			out = append(out, r.Name)
+		}
+	}
+	return out
+}
+
+// defaultResType 返回默认档位（配置缺失/不在支持列表时回退到首个支持档位，再回退 1K）。
+func (m *ModelDef) defaultResType() int {
+	if containsInt(m.ResTypes, m.DefaultResType) {
+		return m.DefaultResType
+	}
+	if len(m.ResTypes) > 0 {
+		return m.ResTypes[0]
+	}
+	return 2
 }
 
 func FindModel(name string) *ModelDef {
@@ -176,15 +228,21 @@ type SizePlan struct {
 //
 // 支持的写法（空白/|/@/, 分隔的 token 组合均可）：
 //
-//	""             → 默认 1:1 · 1K（native）
+//	""             → 默认 1:1 · 模型默认档位（native）
 //	"1K"/"2K"/"4K" → 档位；比例取 1:1
-//	"16:9"         → 比例；档位取 1K
+//	"16:9"         → 比例；档位取模型默认档位
 //	"2K|16:9"      → 档位 + 比例
 //	"1024x1024"    → 像素 → 取最接近的比例 + 按面积吸附档位
+//
+// 档位 / 比例超出该模型能力时返回错误（错误信息列出该模型支持的档位 / 比例）。
 func ParseSize(raw string, m *ModelDef) (SizePlan, error) {
 	s := strings.ToLower(strings.TrimSpace(raw))
+	defRes := 2
+	if m != nil {
+		defRes = m.defaultResType()
+	}
 	if s == "" {
-		return SizePlan{Ratio: mustRatio(6), Res: mustRes(2), Applied: "native"}, nil
+		return SizePlan{Ratio: mustRatio(6), Res: mustRes(defRes), Applied: "native"}, nil
 	}
 	plan := SizePlan{}
 	haveRatio, haveRes := false, false
@@ -231,14 +289,16 @@ func ParseSize(raw string, m *ModelDef) (SizePlan, error) {
 		plan.Ratio = mustRatio(6) // 只给了档位 → 1:1
 	}
 	if !haveRes {
-		plan.Res = mustRes(2) // 只给了比例 → 1K
+		plan.Res = mustRes(defRes) // 只给了比例 → 模型默认档位
 	}
 	// 模型能力检查
-	if !containsInt(m.RatioIDs, plan.Ratio.ID) {
-		return plan, fmt.Errorf("ratio %s not supported by %s", plan.Ratio.Name, m.Name)
-	}
-	if !containsInt(m.ResTypes, plan.Res.Type) {
-		return plan, fmt.Errorf("resolution %s not supported by %s (supported: 1K, 2K, 4K)", plan.Res.Name, m.Name)
+	if m != nil {
+		if !containsInt(m.RatioIDs, plan.Ratio.ID) {
+			return plan, fmt.Errorf("ratio %s not supported by %s (supported: %s)", plan.Ratio.Name, m.Name, strings.Join(m.RatioNames(), ", "))
+		}
+		if !containsInt(m.ResTypes, plan.Res.Type) {
+			return plan, fmt.Errorf("resolution %s not supported by %s (supported: %s)", plan.Res.Name, m.Name, strings.Join(m.ResNames(), ", "))
+		}
 	}
 	plan.Applied = "ratio_only" // 是否 exact 由实际尺寸决定
 	return plan, nil
@@ -329,15 +389,18 @@ func ParseBackground(raw string) (int, error) {
 	return 0, fmt.Errorf("unsupported background %q (use auto | opaque | transparent)", raw)
 }
 
-// CheckCount 校验一次生成张数（只允许 1 / 2 / 4）。
+// CheckCount 校验一次生成张数。n=0（未指定）→ 1，前提是该模型支持单张；
+// 只支持多张的模型（如极致美学系列 supportGenerationLimits=[4]）不擅自放大张数（会多扣积分）→ 报错要求显式 n。
 func CheckCount(n int, m *ModelDef) (int, error) {
 	if n == 0 {
-		return 1, nil
+		if containsInt(m.Counts, 1) {
+			return 1, nil
+		}
+		return 0, fmt.Errorf("n is required for %s: it does not support a single image (allowed: %s)", m.Name, joinInts(m.Counts))
 	}
 	if containsInt(m.Counts, n) {
 		return n, nil
 	}
-	sort.Ints(m.Counts)
 	return 0, fmt.Errorf("n=%d is not supported by %s (allowed: %s)", n, m.Name, joinInts(m.Counts))
 }
 
@@ -347,4 +410,35 @@ func joinInts(xs []int) string {
 		parts[i] = strconv.Itoa(x)
 	}
 	return strings.Join(parts, ", ")
+}
+
+// ---- 画质档（imageQuality）----
+//
+// settings.imageQualities：1=low 低画质 · 2=medium 标准画质（前端默认）· 3=high 高画质 · 4=xhigh 超高画质 · 5=max 极致画质。
+// 仅 supportImageQuality 非空的模型（fal-gpt-image-2-medium-quality / sky-gpt-image-2.5|2.6 flare|sunburst）接受该参数；
+// 画布前端在模型支持时才下发 imageQuality（默认取模型 defaultImageQuality）。
+
+var qualityNames = map[int]string{1: "low", 2: "medium", 3: "high", 4: "xhigh", 5: "max"}
+
+// QualityName 返回 qualityID 的英文档位名（未知返回 ""）。
+func QualityName(id int) string { return qualityNames[id] }
+
+// ParseQuality 把 quality 参数映射到 imageQuality id；"" → 0（未指定）。
+func ParseQuality(raw string) (int, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	switch s {
+	case "":
+		return 0, nil
+	case "low", "1", "低", "低画质":
+		return 1, nil
+	case "medium", "standard", "2", "标准", "标准画质":
+		return 2, nil
+	case "high", "3", "高", "高画质":
+		return 3, nil
+	case "xhigh", "ultra", "4", "超高", "超高画质":
+		return 4, nil
+	case "max", "5", "极致", "极致画质":
+		return 5, nil
+	}
+	return 0, fmt.Errorf("unsupported quality %q (use low | medium | high | xhigh | max, or 1-5)", raw)
 }

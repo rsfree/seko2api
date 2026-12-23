@@ -268,13 +268,16 @@ func TestPanelStatsSanitizedAndAggregates(t *testing.T) {
 		t.Fatalf("artifact kinds = %v", kinds)
 	}
 
-	// 模型与档位
-	if len(st.Models.Image) != 1 || st.Models.Image[0].Name != "seko-nb3" {
-		t.Fatalf("image models unexpected: %+v", st.Models.Image)
+	// 模型与档位（全量图片模型表；seko-nb3 在前）
+	if len(st.Models.Image) != len(Models) || st.Models.Image[0].Name != "seko-nb3" {
+		t.Fatalf("image models unexpected: count=%d want=%d first=%q", len(st.Models.Image), len(Models), st.Models.Image[0].Name)
 	}
 	im := st.Models.Image[0]
 	if len(im.Prices) != 3 || im.Prices[0].Res != "1K" || im.Prices[0].PromoPoints != 1 || im.Prices[0].ListPoints != 4 {
 		t.Fatalf("image prices unexpected: %+v", im.Prices)
+	}
+	if len(im.Resolutions) != 3 || im.DefaultResolution != "1K" || len(im.Backgrounds) != 3 || len(im.Qualities) != 0 {
+		t.Fatalf("image capabilities unexpected: %+v", im)
 	}
 	if len(st.Models.Video) != 1 || st.Models.Video[0].Name != "seko-video-2.0" || len(st.Models.Video[0].Resolutions) != 4 {
 		t.Fatalf("video models unexpected: %+v", st.Models.Video)

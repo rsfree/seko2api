@@ -449,6 +449,9 @@ type GenImageReq struct {
 	ResolutionType int      `json:"resolutionType"`
 	Count          int      `json:"count"`
 	BackgroundType *int     `json:"backgroundType,omitempty"`
+	// ImageQuality 画质档（1 low … 5 max）：仅 supportImageQuality 非空的模型才下发（2026-12-23 实测于画布前端
+	// InfiniteCanvas chunk：`...Gt&&R?{imageQuality:R}:{}`，Gt = 模型 supportImageQuality.length>0）。
+	ImageQuality *int `json:"imageQuality,omitempty"`
 }
 
 type GenImageResp struct {

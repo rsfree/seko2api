@@ -11,6 +11,7 @@
 - 一个账号一条登录态（Bearer + userId + clientid），可配多个账号轮询
 - **管理面板（v0.5.3）**：`GET /panel` 单文件控制台（账号池 / 生成调试 / 任务与产物 / 总览 / 用量与成本 / 错误与日志 / 模型与档位 / 运行配置），数据来自 `/v1/stats`、`/admin/config`、`/admin/logs`、`/admin/errors`（凭据脱敏；配置 `panel_auth` 后整面走 Basic Auth，见 §9）
 - **保留期清理（v0.5.7）**：终态任务与转存产物默认保留 7 天 / 上限 2000 条，过期自动清理（含孤儿产物与 `/v1/videos` 内存任务）；按 API Key 令牌桶限流（默认 600 次/分钟）；等待账号槽位超过 32 个直接 429（见 §3、§6）
+- **每日登录积分自动领取（v0.5.9）**：每天北京时间 0 点后自动为所有账号领取当日登录积分（10 分/账号，当日有效）；启动即补领、失败指数退避重试，面板可看状态/手动领取（见 §2.8）
 - 未支持的能力（图生图 `image`/`mask`、水印、视频参考图、付费分辨率…）**显式 400**，不静默丢参数
 
 > 本项目与商汤科技无关，非官方、未获授权，仅用于本人授权账号的协议互操作与个人学习。
@@ -18,7 +19,8 @@
 
 接口逆向细节、加密层、全端点表、踩坑：
 [`docs/upstream/seko-nb3-api.md`](docs/upstream/seko-nb3-api.md)（图片）、
-[`docs/upstream/seko-video-api.md`](docs/upstream/seko-video-api.md)（视频）。
+[`docs/upstream/seko-video-api.md`](docs/upstream/seko-video-api.md)（视频）、
+[`docs/upstream/seko-daily-login.md`](docs/upstream/seko-daily-login.md)（每日登录积分）。
 方舟协议面的映射 / 降级矩阵 / 状态机 / 错误码 / 未做清单：[`docs/ark-protocol.md`](docs/ark-protocol.md)。
 
 ---
@@ -282,6 +284,26 @@ curl http://127.0.0.1:8790/api/v3/contents/generations/tasks/cgt-20261222080000-
 - **持久化**：任务存文件 `task_store_path`（默认 `data/ark_tasks.json`，0600，原子写）；重启后终态任务直接可查、非终态继续回查上游。任务绑定创建它的 API Key 指纹（HMAC），换 key 查 → 404 且不发上游请求。
 - **后台协调器**：`ark_worker_interval_s > 0` 时启用（周期性过期判定 + 带 `callback_url` 任务的上游回查与推送）。
 
+### 2.8 每日登录积分自动领取（v0.5.9）
+
+Seko 网页端每天登录赠送 **10 积分**（免费会员 `dailyGiftPoints=10`），**当日 23:59:59（北京时间）清零**，且**必须调领取接口才发**（只读余额不触发）。上游接口见 [`docs/upstream/seko-daily-login.md`](docs/upstream/seko-daily-login.md)：
+
+```
+POST /guodong-api/guodong-point-fusion/v1/points/tasks/complete   {"taskType":"login"}
+  → {"code":200,"msg":"领取成功"}                    本次领取成功
+  → {"code":1008000001,"msg":"任务已完成，无法重复领取"}  今天已领（幂等）
+GET  /guodong-api/guodong-point-fusion/v1/points/tasks/check?taskType=login → data:true/false
+```
+
+本服务内置后台调度（`daily.go`，`daily_login_auto` 默认开启）：
+
+- **时机**：启动立即扫一遍（重启/首次部署当天补领），之后每 **30s** 扫一次；北京时间（固定 UTC+8，不依赖容器时区/tzdata）自然日已确认领取的账号直接跳过（零上游请求），所以 **0 点后最迟 ~30s** 完成当日全部账号领取。
+- **幂等**：只调 `complete`（与前端一致）；`200` 记「本次领取」，`1008000001` 记「此前已领」，两者都算今天已领。
+- **失败退避**：其他错误（网络/上游业务码）按 `1m → 2m → 4m …` 封顶 30m 重试，成功后清空错误；重启后状态为空，首次扫描用一次 `complete` 幂等恢复。
+- **领取成功后**：立即 `GET /points/view/current?forceRefresh=true` 回查余额，刷新面板积分缓存。
+- **面板**：账号池每行显示「每日签到 今日已领 / 待领取 / 领取失败」；`POST /admin/accounts/claim-daily`（全部）与 `POST /admin/accounts/{name}/claim-daily`（单个）可手动触发（已领跳过、失败不等退避）。`/v1/stats` 的账号对象带 `daily_login_today / daily_login_date / daily_login_at / daily_login_result / daily_login_error`。
+- **关闭**：`"daily_login_auto": false` 或 `SEKO2API_DAILY_LOGIN_AUTO=0`。
+
 ---
 
 ## 3. 配置
@@ -310,7 +332,8 @@ curl http://127.0.0.1:8790/api/v3/contents/generations/tasks/cgt-20261222080000-
   "task_max_count": 2000,
   "panel_auth": "seko:<password>",
   "api_key_rate_limit_rpm": 600,
-  "max_waiting_requests": 32
+  "max_waiting_requests": 32,
+  "daily_login_auto": true
 }
 ```
 
@@ -331,11 +354,13 @@ curl http://127.0.0.1:8790/api/v3/contents/generations/tasks/cgt-20261222080000-
 | `panel_auth` | 管理面板 Basic Auth `"user:pass"`；**空 = 不鉴权**（本地默认）。设置后 `/panel`、`/`、`/v1/stats`、`/admin/*` 全部要求 Basic Auth（401 + `WWW-Authenticate`）；API 面（Bearer API Key）、`/healthz`、`/files/...` 不受影响。生产（公网）必须设置 |
 | `api_key_rate_limit_rpm` | 每把 API Key 每分钟请求数（令牌桶，默认 600；`<0` 关闭）。速率 rpm/60 每秒，突发 `min(60, max(10, rpm/10))`；`/v1/*` 与 `/api/v3/*` 共用同一桶、按 key 下标隔离；超限 429 + `Retry-After` |
 | `max_waiting_requests` | 同时等待账号并发槽位的请求上限（默认 32；`<0` 不限）。槽位空闲不占名额；需要排队且已满 → 立即 429 + `Retry-After: 5`（`/v1/images/generations`、`/v1/videos`、`/api/v3/.../tasks` 三个创建入口一致） |
+| `daily_login_auto` | 每日登录积分自动领取（默认 `true`）。后台每 30s 扫描：北京时间今天未确认领取的账号调一次上游 `points/tasks/complete`（`taskType=login`），成功/已领都记为今天已领，失败按 1m→30m 指数退避；领取成功后 `forceRefresh` 回查余额。`false` 关闭（面板「领今日积分」按钮仍可手动触发） |
 
 环境变量覆盖（适合只把密钥放环境里）：`SEKO2API_LISTEN`、`SEKO2API_API_KEYS`（逗号分隔）、
 `SEKO2API_TOKEN` + `SEKO2API_USER_ID` + `SEKO2API_CLIENTID`（+ 可选 `SEKO2API_CANVAS_ID`）、`SEKO2API_CONFIG`、
 `SEKO2API_TASK_STORE_PATH`、`SEKO2API_ARK_WORKER_INTERVAL_S`、`SEKO2API_ARTIFACT_DIR`、`SEKO2API_ARTIFACT_BASE_URL`、
-`SEKO2API_TASK_RETENTION_DAYS`、`SEKO2API_TASK_MAX_COUNT`、`SEKO2API_PANEL_AUTH`、`SEKO2API_API_KEY_RATE_LIMIT_RPM`、`SEKO2API_MAX_WAITING_REQUESTS`。
+`SEKO2API_TASK_RETENTION_DAYS`、`SEKO2API_TASK_MAX_COUNT`、`SEKO2API_PANEL_AUTH`、`SEKO2API_API_KEY_RATE_LIMIT_RPM`、`SEKO2API_MAX_WAITING_REQUESTS`、
+`SEKO2API_DAILY_LOGIN_AUTO`（`1`/`0`，默认 `1`）。
 
 多账号：`accounts[]` 里加多项即可，按轮询选号（每账号独立并发闸）。
 
@@ -400,7 +425,8 @@ go test ./...     # ~4s：图片 size/别名/积分表/多图终态 + 真实加�
 | 方舟面 · 记录清理 | ✅ v0.5.7：`task_retention_days`（默认 7）/ `task_max_count`（默认 2000）后台清扫（启动一次 + 每 10 分钟）；只删终态任务，不删仍需查询的进行中任务 |
 | 限流 / 排队上限 | ✅ v0.5.7：按 API Key 令牌桶（默认 600 次/分钟）+ 等待账号槽位上限（默认 32）→ 429 + `Retry-After`；nginx 另有按 IP 的 600r/m |
 | 面板鉴权 | ✅ v0.5.7：`panel_auth`（Basic Auth）保护 `/panel`、`/`、`/v1/stats`、`/admin/*`；线上已开启 |
-| 多账号 / 积分轮换 / 管理面板 | 多账号轮询已支持；管理面板 `https://seko.1task.cn/panel`（v0.5.3，凭据脱敏，8 个视图；v0.5.7 起线上走 Basic Auth 登录）；签到、积分自动对账未做 |
+| 多账号 / 积分轮换 / 管理面板 | 多账号轮询已支持；管理面板 `https://seko.1task.cn/panel`（v0.5.3，凭据脱敏，8 个视图；v0.5.7 起线上走 Basic Auth 登录） |
+| 每日登录积分 | ✅ v0.5.9：每天北京时间 0 点后自动领（`daily.go`；启动即扫 + 每 30s；失败 1m→30m 退避；面板显示状态并可手动领取）；积分自动对账（余额与消耗流水核对）仍未做 |
 | 促销到期 | `promoEndAt = 2026-12-22 23:59:59 (+08)`，过期后 `PointsFor` 自动回原价（1K=4/2K=5/4K=10），`usage.points` 以上游 `deductPoints` 为准 |
 | 部署 | 已上线 `ai-prod`（`154.40.45.22`，容器回环 `127.0.0.1:39087`）：**https://seko.1task.cn** · 面板 **https://seko.1task.cn/panel**（宝塔 nginx + Let's Encrypt，部署声明见 `deploy/ai-prod/`） |
 
@@ -421,6 +447,8 @@ ark_api.go       方舟面 HTTP handler + dry-run + 回调推送（SSRF 守卫�
 artifact.go      产物转存：抓上游 mp4、校验、原子落盘、签名 capability URL 下载端点
 panel.go       管理面板后端：/panel 页面 + /v1/stats、/admin/* 只读数据端点 + 请求日志中间件 + 积分缓存
 panel.html     管理面板前端（单文件，go:embed；零外部依赖）
+daily.go       每日登录积分自动领取：北京时间自然日状态机 + 后台扫描/退避 + /admin/accounts/*/claim-daily
+daily_test.go  每日登录积分零计费测试（领取/幂等/退避/跨零点/循环/管理端点/鉴权/配置开关）
 panel_test.go  面板零计费测试（路由 / 脱敏 / 聚合 / 日志中间件 / 刷新节流）
 ref.go         参考图（图生图 / 多图生图）：image 字段解析、外链下载（SSRF 守卫）、上传 OSS + 建画布节点
 ref_test.go    参考图零计费测试（解析 / 单图多图全链路 / 坏输入 / 上游失败 / 超限）
@@ -432,6 +460,7 @@ errors.go      方舟错误信封
 assets/seko_wasm_20260909123627_bg.wasm   站点 wasm（sha256 3392ea1d…76cfb，137,513 B）
 docs/upstream/seko-nb3-api.md             图片接口逆向记录
 docs/upstream/seko-video-api.md           视频接口逆向记录
+docs/upstream/seko-daily-login.md         每日登录积分接口逆向记录（taskType=login）
 docs/ark-protocol.md                      方舟协议面：映射 / 降级矩阵 / 状态机 / 错误表 / 未做清单
 ```
 
@@ -462,7 +491,7 @@ docs/ark-protocol.md                      方舟协议面：映射 / 降级矩�
 
 | 分组 | 视图 | 内容 |
 |---|---|---|
-| 运营 | 账号池 `#accounts` | 账号（user_id / clientid 掩码、JWT 昵称与长度）、画布配置、积分余额（缓存 60s、点击刷新）、并发占用、异常提示条 |
+| 运营 | 账号池 `#accounts` | 账号（user_id / clientid 掩码、JWT 昵称与长度）、画布配置、积分余额（缓存 60s、点击刷新）、每日签到状态（今日已领/待领取/失败，可「领取今日积分」）、并发占用、异常提示条 |
 | 运营 | 生成调试 `#generate` | 浏览器**直接带 API Key** 调 `/v1/images/generations`（同步；可选参考图：文件多选 → data URL 或粘贴 URL，走图生图 / 多图生图）或 `/v1/videos`（异步：提交 → 查询 → 下载），展示请求与响应；密钥只存本浏览器（可选 localStorage），不经过面板接口 |
 | 运营 | 任务与产物 `#tasks` | 方舟协议面（持久化）+ `/v1/videos`（内存）最近 100 条任务、积分（实扣/预估）、详情弹窗；转存视频与本次进程内生图产物画廊 |
 | 观测 | 总览 `#overview` | 积分合计、任务状态、按模型用量、系统状态（版本、运行时长、配置摘要、促销窗口） |
@@ -481,6 +510,8 @@ docs/ark-protocol.md                      方舟协议面：映射 / 降级矩�
 | `GET /admin/errors?days=7` | 错误聚合：按业务码 / HTTP 状态 / 端点（基于内存环留存） |
 | `POST /admin/accounts/refresh` | 刷新全部账号积分余额（上游只读查询；服务端 3s 节流，60s 后台自动过期刷新） |
 | `POST /admin/accounts/{name}/refresh` | 刷新单个账号余额 |
+| `POST /admin/accounts/claim-daily` | 立即领取全部账号的今日登录积分（v0.5.9；已领跳过、失败不等退避；返回最新账号视图） |
+| `POST /admin/accounts/{name}/claim-daily` | 立即领取单个账号的今日登录积分（返回该账号视图） |
 
 设计约束（对抗审查要点）：
 
@@ -489,7 +520,9 @@ docs/ark-protocol.md                      方舟协议面：映射 / 降级矩�
   （401 + `WWW-Authenticate: Basic`；用户名/密码常数时间比较）。未设置则不鉴权（本地开发默认）。
   面板含任务 Prompt、产物下载 URL（含 `/files/{id}/{sig}` 签名）、请求日志，**公网部署必须设置 `panel_auth`**（线上 ai-prod 已开启，凭据在 `/opt/seko2api/.env`）。
 - **匿名访问者无法借面板扣积分**：服务端不提供生成写端点；生成调试由浏览器带 API Key 直连 `/v1/*`。
-  余额刷新是唯一的上游写触发点，但只读且服务端节流（≤1 次 / 3s / 账号）。
+  面板侧唯一会调上游写接口的是「领取今日登录积分」（`claim-daily`，固定 `taskType=login`，幂等、只领不花），
+  且与其余 `/admin/*` 一样受 `panel_auth` 保护（未配置时本地/open 面板可被刷该请求，但只会重复得到「已领」，无消耗）；
+  余额刷新是只读查询且服务端节流（≤1 次 / 3s / 账号）。
 - **日志不落 capability 签名**：中间件用 Go 1.22 路由模式（`r.Pattern`）作为端点名，`/files/{id}/{sig}/{name}` 的真实签名不会进日志；
   面板自身、`/admin/*`、`/v1/stats`、`/healthz` 不记录。
 - **XSS**：前端所有动态文本（Prompt、错误、账号名、日志备注）经 `esc()` 转义后写入；URL 只允许 `http(s)://` 或站内 `/` 路径；

@@ -118,6 +118,8 @@ wasm 内部（Rust 编译，`aes-0.8.4` + `rsa-0.9.9` + `base64-0.22.1` + `num-b
 
 未取证：`POST /seko-api/seko-canvas/v1/canvas`（用户主动建画布，body 形状见 §4.4 附注——**本服务不新建画布**，只用已有画布）。
 
+> 每日登录积分（`POST .../guodong-point-fusion/v1/points/tasks/complete`，`taskType=login`）不在本表范围，单独记录在 [`seko-daily-login.md`](./seko-daily-login.md)。
+
 ### 4.1 提交生图 `POST /seko-api/seko-canvas/v1/canvas-node/gen-image`
 
 请求体（前端 `InfiniteCanvas` chunk 里 `a2(...)` 同名调用；纯 HTTP 复现验证）：

@@ -34,6 +34,8 @@ services:
       SEKO2API_TASK_MAX_COUNT: "${SEKO2API_TASK_MAX_COUNT:-2000}"
       SEKO2API_API_KEY_RATE_LIMIT_RPM: "${SEKO2API_API_KEY_RATE_LIMIT_RPM:-600}"
       SEKO2API_MAX_WAITING_REQUESTS: "${SEKO2API_MAX_WAITING_REQUESTS:-32}"
+      # 每日登录积分自动领取（v0.5.9，默认 1 开启：每天北京时间 0 点后自动领 10 分/账号；0 关闭）
+      SEKO2API_DAILY_LOGIN_AUTO: "${SEKO2API_DAILY_LOGIN_AUTO:-1}"
     ports:
       # 仅回环；公网走 seko.1task.cn（见 nginx/）
       - "127.0.0.1:39087:8790"

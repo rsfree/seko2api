@@ -116,6 +116,10 @@ func (svc *Service) startBackground(ctx context.Context) context.CancelFunc {
 	svc.startArkWorker(ctx)
 	// 保留期清理：与 worker 是否开启无关；随 ctx 退出（不纳入 jobs.Wait，避免拖住排空）。
 	go svc.retentionLoop(ctx)
+	// 每日登录积分自动领取（daily.go）：默认开启（daily_login_auto=false 关闭）；同样不纳入 jobs.Wait。
+	if svc.cfg.DailyLoginAutoEnabled() && svc.sk != nil && svc.sk.WC != nil {
+		go svc.dailyLoginLoop(ctx)
+	}
 	return cancel
 }
 

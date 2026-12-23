@@ -8,6 +8,7 @@ package main
 //	SEKO2API_USER_ID    单个账号的 user id
 //	SEKO2API_CLIENTID   单个账号的 clientid
 //	SEKO2API_CANVAS_ID  可选：指定画布 id
+//	SEKO2API_DAILY_LOGIN_AUTO 每日登录积分自动领取（1/0，默认 1）
 //
 // 环境变量存在的意义：机器上只放 token，不把凭据写进仓库里的配置文件。
 
@@ -46,6 +47,8 @@ type Config struct {
 	// 限流（P1）：每把 API Key 每分钟请求数（令牌桶）；<0 关闭。等待账号槽位的请求上限；<0 关闭。
 	APIKeyRateLimitRPM int `json:"api_key_rate_limit_rpm"` // 默认 600
 	MaxWaitingRequests int `json:"max_waiting_requests"`   // 默认 32
+	// 每日登录积分自动领取（daily.go）：nil = 未经 applyDefaults（视为关闭）；applyDefaults 默认置 true。
+	DailyLoginAuto *bool `json:"daily_login_auto,omitempty"`
 }
 
 func (c *Config) applyDefaults() {
@@ -91,6 +94,16 @@ func (c *Config) applyDefaults() {
 	if c.MaxWaitingRequests == 0 {
 		c.MaxWaitingRequests = 32
 	}
+	if c.DailyLoginAuto == nil {
+		on := true
+		c.DailyLoginAuto = &on
+	}
+}
+
+// DailyLoginAutoEnabled 返回是否开启每日登录积分自动领取。
+// 零值 Config（未经 applyDefaults）视为关闭，避免测试装配意外起后台领取。
+func (c *Config) DailyLoginAutoEnabled() bool {
+	return c.DailyLoginAuto != nil && *c.DailyLoginAuto
 }
 
 func (c *Config) PollInterval() time.Duration {
@@ -175,6 +188,11 @@ func LoadConfig(path string) (*Config, error) {
 	if v := strings.TrimSpace(os.Getenv("SEKO2API_MAX_WAITING_REQUESTS")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
 			cfg.MaxWaitingRequests = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("SEKO2API_DAILY_LOGIN_AUTO")); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			cfg.DailyLoginAuto = &b
 		}
 	}
 	if tok := strings.TrimSpace(os.Getenv("SEKO2API_TOKEN")); tok != "" {

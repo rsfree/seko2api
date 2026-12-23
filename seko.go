@@ -5,6 +5,7 @@ package main
 // 实测链路（2026-12-22，猎取 + 纯 HTTP 复现）：
 //   GET  /guodong-api/guodong-point-fusion/v1/points/view/current   → data.total 积分余额
 //   GET  /guodong-api/guodong-point-fusion/v1/points/view/check?amount=N → data=true/false
+//   POST /guodong-api/guodong-point-fusion/v1/points/tasks/complete  → {"taskType":"login"} 每日登录积分（daily.go）
 //   GET  /seko-api/seko-canvas/v1/canvas?pageNum=1&pageSize=20        → data.rows[].id（画布列表）
 //   POST /seko-api/seko-canvas/v1/canvas-node/gen-image               → data.nodeId / nodeGenId
 //   GET  /seko-api/seko-canvas/v1/canvas-node/{nodeId}/detail         → data.node.genStatus + data.generations[]
@@ -17,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -157,7 +159,17 @@ type PointsInfo struct {
 }
 
 func (s *Seko) Points(ctx context.Context, acc *Account) (*PointsInfo, error) {
-	data, err := s.do(ctx, acc, http.MethodGet, "/guodong-api/guodong-point-fusion/v1/points/view/current", nil)
+	return s.pointsView(ctx, acc, "")
+}
+
+// PointsForceRefresh 同 Points，但带 forceRefresh=true 绕过上游缓存。
+// 领取积分后前端 updatePointsStore(true) 就是这么回查的（2026-12-23 实测）。
+func (s *Seko) PointsForceRefresh(ctx context.Context, acc *Account) (*PointsInfo, error) {
+	return s.pointsView(ctx, acc, "?forceRefresh=true")
+}
+
+func (s *Seko) pointsView(ctx context.Context, acc *Account, query string) (*PointsInfo, error) {
+	data, err := s.do(ctx, acc, http.MethodGet, "/guodong-api/guodong-point-fusion/v1/points/view/current"+query, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -172,6 +184,39 @@ func (s *Seko) Points(ctx context.Context, acc *Account) (*PointsInfo, error) {
 		return nil, &UpstreamError{HTTPStatus: 200, Msg: "missing points balance"}
 	}
 	return &PointsInfo{Total: *p.Total, UsedTotal: p.UsedTotal}, nil
+}
+
+// ---- 每日登录积分（积分任务 taskType=login） ----
+//
+// 上游事实（2026-12-23 实测，见 docs/upstream/seko-daily-login.md）：
+//   POST /guodong-api/guodong-point-fusion/v1/points/tasks/complete  {"taskType":"login"}
+//        → {"code":200,"msg":"领取成功","data":null}           本次领取成功
+//        → {"code":1008000001,"msg":"任务已完成，无法重复领取"}  今天已经领过（幂等）
+//   GET  /guodong-api/guodong-point-fusion/v1/points/tasks/check?taskType=login → data:true(已领)/false(未领)
+//   奖励 10 分（免费会员 dailyGiftPoints=10），expireTime=当日 23:59:59（北京时间），当日 24:00 清零。
+
+const (
+	// DailyLoginTaskType 是「每日登录积分」在积分任务接口里的 taskType 值（前端 app-shell PointsGift 同款）。
+	DailyLoginTaskType = "login"
+	// bizTaskAlreadyCompleted 是上游「任务今天已完成、无法重复领取」业务码（前端枚举 TASK_ALREADY_COMPLETED）。
+	bizTaskAlreadyCompleted = 1008000001
+)
+
+// CompleteLoginTask 领取当日登录积分。
+//
+// 返回 claimed=true 表示本次领取成功（code=200「领取成功」）；
+// claimed=false 且 err=nil 表示今天已经领过（业务码 1008000001，幂等，不算失败）；
+// 其余错误（传输错误 / 其他业务码）原样返回。
+func (s *Seko) CompleteLoginTask(ctx context.Context, acc *Account) (claimed bool, err error) {
+	_, err = s.do(ctx, acc, http.MethodPost, "/guodong-api/guodong-point-fusion/v1/points/tasks/complete", map[string]string{"taskType": DailyLoginTaskType})
+	if err != nil {
+		var ue *UpstreamError
+		if errors.As(err, &ue) && ue.BizCode == bizTaskAlreadyCompleted {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }
 
 // CheckPoints 询问上游「积分是否够扣 amount」。不回显余额数字之外的任何信息。

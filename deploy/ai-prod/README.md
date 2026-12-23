@@ -66,6 +66,14 @@ grep '^SEKO2API_PANEL_AUTH=' /opt/seko2api/.env      # 查看（user:pass）
 
 负数 = 关闭对应开关。日志里 `retention: purged ...` 为清扫记录。
 
+## 每日登录积分自动领取（v0.5.9，默认开启）
+
+- 每天北京时间（UTC+8）0 点后，后台最迟 ~30s 内为全部账号调上游 `points/tasks/complete`（`taskType=login`）领取当日 10 分（当日 23:59:59 清零）；启动即补领。
+- 开关：`SEKO2API_DAILY_LOGIN_AUTO`（默认 `1`；`.env` 里设 `0` 关闭）。
+- 日志关键字：`daily-login <账号>: claimed today's login points` / `already claimed today` / 失败与下次重试间隔。
+- 面板账号池每行显示「每日签到」状态，`领取今日积分` 按钮 = `POST /admin/accounts/claim-daily`（已领跳过、失败立即重试）。
+- 上游接口事实见 `docs/upstream/seko-daily-login.md`。
+
 ## 配置要点
 
 - `SEKO2API_LISTEN=0.0.0.0:8790` 由 compose 注入（覆盖 config 里的 `127.0.0.1`），宿主只暴露 `127.0.0.1:39087`。

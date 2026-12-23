@@ -334,6 +334,7 @@ ul.notes code { font-size:11.5px; background:var(--surface-2); padding:1px 5px; 
           <h3>账号池 <span class="hint">strict round-robin 轮询选号 · 色条 = 异常指示灯</span></h3>
           <span class="grow"></span>
           <span class="note" id="accNote"></span>
+          <button class="xs" id="btnClaimDaily" title="立即为所有账号领取今日登录积分（已领的自动跳过；等价于每天北京时间 0 点后的自动领取）">领取今日积分</button>
           <button class="xs" id="btnRefreshCredits" title="向上游逐个查询账号积分余额（服务端有节流）">刷新全部余额</button>
         </header>
         <div class="tbl-wrap">
@@ -598,7 +599,7 @@ ul.notes code { font-size:11.5px; background:var(--surface-2); padding:1px 5px; 
           <div class="pad"><table class="kv plain" id="cfgKv"></table></div>
         </div>
         <div class="box">
-          <header><h3>面板数据端点 <span class="hint">配置 panel_auth 后需 Basic Auth；刷新余额为上游只读查询</span></h3></header>
+          <header><h3>面板数据端点 <span class="hint">配置 panel_auth 后需 Basic Auth；刷新余额只读，领取积分只领每日登录任务（幂等）</span></h3></header>
           <div class="pad">
             <table class="kv plain">
               <tr><td>GET <code>/v1/stats</code></td><td>账号池 / 任务 / 产物 / 模型 / 用量主数据</td></tr>
@@ -607,6 +608,8 @@ ul.notes code { font-size:11.5px; background:var(--surface-2); padding:1px 5px; 
               <tr><td>GET <code>/admin/errors</code></td><td>错误聚合（业务码 / 状态 / 端点）</td></tr>
               <tr><td>POST <code>/admin/accounts/refresh</code></td><td>刷新全部账号积分余额（节流）</td></tr>
               <tr><td>POST <code>/admin/accounts/{name}/refresh</code></td><td>刷新单个账号积分余额</td></tr>
+              <tr><td>POST <code>/admin/accounts/claim-daily</code></td><td>立即领取全部账号的今日登录积分（已领跳过）</td></tr>
+              <tr><td>POST <code>/admin/accounts/{name}/claim-daily</code></td><td>立即领取单个账号的今日登录积分</td></tr>
             </table>
           </div>
         </div>
@@ -643,6 +646,7 @@ GET  /files/{id}/{sig}/video.mp4   转存产物（能力 URL，路径签名即�
               <li>面板凭据脱敏：账号 token 只给长度与 JWT 昵称，API Key 只给数量，不回传任何凭据原文；公网部署须在 config/env 设置 <code>panel_auth</code>（Basic Auth 保护 /panel、/v1/stats、/admin/*）。</li>
               <li>保留期清理（默认 7 天 / 2000 条）：过期终态任务与其产物、孤儿产物、内存 /v1/videos 任务自动清理；缺时间戳的记录与非终态任务不参与。</li>
               <li>限流：每把 API Key 令牌桶（默认 600 次/分钟，突发 60）；等待账号槽位的请求超过 <code>max_waiting_requests</code>（默认 32）直接 429 + Retry-After。</li>
+              <li>每日登录积分（默认开启，<code>daily_login_auto</code>）：后台启动即扫、每 30s 扫一次，按北京时间自然日对未领账号调上游 <code>points/tasks/complete</code>（<code>taskType=login</code>，幂等）；失败 1m→30m 退避；领取成功后回查余额。积分当日 24:00 清零，每天 0 点后最迟 ~30s 自动领取。</li>
             </ul>
           </div>
         </div>
@@ -854,12 +858,14 @@ function renderAccounts(){
   $('aUsed').textContent = st.points_known ? fmtNum(st.points_used) : '—';
   $('aSlots').textContent = act + ' / ' + cap;
   $('aErrors').textContent = S.errors ? fmtInt(S.errors.failed) : '—';
-  $('accNote').textContent = '余额缓存 60s 自动刷新 · 手动刷新服务端 3s 节流';
+  const dailyOn = !S.cfg || S.cfg.daily_login_auto !== false;
+  $('accNote').textContent = '余额缓存 60s 自动刷新 · 手动刷新服务端 3s 节流 · 每日签到 每日 0 点后自动领取';
 
   const warns = [];
   accts.forEach(a => {
     if (!a.canvas_id) warns.push({ name: a.name, text: '未配置画布（首次请求自动发现）', bad: false });
     if (a.points_error) warns.push({ name: a.name, text: '余额查询失败：' + a.points_error, bad: true });
+    if (dailyOn && !a.daily_login_today && a.daily_login_error) warns.push({ name: a.name, text: '每日签到失败：' + a.daily_login_error, bad: true });
   });
   const bar = $('alertBar');
   if (warns.length) {
@@ -877,6 +883,18 @@ function renderAccounts(){
     const used = a.points_used == null ? '' : ' <span class="of">/ 已用 ' + fmtNum(a.points_used) + '</span>';
     const syncTag = a.points_error ? tag('查询失败', 'bad') : (a.points_total != null ? tag('已同步', 'ok') : tag('未查询', 'mute'));
     const fetched = a.points_fetched_at ? ' · ' + fmtTime(a.points_fetched_at).slice(11) : '';
+    let daily;
+    if (!dailyOn) {
+      daily = '<div class="cell-sub">每日签到 ' + tag('未开启', 'mute') + '</div>';
+    } else if (a.daily_login_today) {
+      const how = a.daily_login_result === 'claimed' ? '本次领取' : '此前已领';
+      const when = a.daily_login_at ? ' · ' + fmtTime(a.daily_login_at).slice(11, 16) : '';
+      daily = '<div class="cell-sub">每日签到 ' + tag('今日已领', 'ok') + ' ' + how + when + '</div>';
+    } else if (a.daily_login_error) {
+      daily = '<div class="cell-sub bad" title="' + esc(a.daily_login_error) + '">每日签到 ' + tag('领取失败', 'bad') + ' ' + esc(a.daily_login_error) + '</div>';
+    } else {
+      daily = '<div class="cell-sub">每日签到 ' + tag('待领取', 'mute') + '</div>';
+    }
     const statusTag = a.status === 'ok' ? tag('可用', 'ok') : tag('注意', 'warn');
     const canvas = a.canvas_id
       ? '<span class="mono" style="font-size:12px">' + esc(a.canvas_id) + '</span>' + (a.canvas_discovered ? '<div class="cell-sub">自动发现（已缓存）</div>' : '')
@@ -886,11 +904,11 @@ function renderAccounts(){
       '<td class="mark"><i></i></td>' +
       '<td><div class="who"><div class="nm">' + esc(a.name) + '</div><div class="id">uid ' + esc(a.user_id) + '</div></div></td>' +
       '<td>' + statusTag + (a.points_error ? '<div class="cell-sub bad" title="' + esc(a.points_error) + '">' + esc(a.points_error) + '</div>' : '') + '</td>' +
-      '<td><div class="cred"><span class="n">' + bal + '</span>' + used + '</div><div class="cell-sub">' + syncTag + fetched + '</div></td>' +
+      '<td><div class="cred"><span class="n">' + bal + '</span>' + used + '</div><div class="cell-sub">' + syncTag + fetched + '</div>' + daily + '</td>' +
       '<td>' + canvas + '</td>' +
       '<td>' + token + '</td>' +
       '<td><span class="num">' + a.active + ' / ' + a.capacity + '</span><div class="bar' + (pct >= 100 ? ' warn' : '') + '"><i style="width:' + Math.min(100, pct) + '%"></i></div></td>' +
-      '<td class="acts"><button class="xs" type="button" data-act="refresh-acc" data-name="' + esc(a.name) + '">刷新余额</button></td>' +
+      '<td class="acts"><button class="xs" type="button" data-act="refresh-acc" data-name="' + esc(a.name) + '">刷新余额</button> <button class="xs" type="button" data-act="claim-acc" data-name="' + esc(a.name) + '">领今日积分</button></td>' +
     '</tr>';
   }).join('');
   $('accBody').innerHTML = rows || '<tr><td colspan="8"><div class="empty">没有账号</div></td></tr>';
@@ -1385,6 +1403,7 @@ function renderConfig(){
     ['面板鉴权（Basic Auth）', c.panel_auth_enabled ? '已开启（/panel、/v1/stats、/admin/* 需登录）' : '未开启（公网部署务必设置 panel_auth）'],
     ['API Key 限流', c.api_key_rate_limit_rpm > 0 ? (c.api_key_rate_limit_rpm + ' 次/分钟/Key（令牌桶）') : '关闭（负数）'],
     ['等待账号槽位上限', c.max_waiting_requests > 0 ? (c.max_waiting_requests + ' 个（超出直接 429）') : '不限（负数）'],
+    ['每日登录积分自动领取', c.daily_login_auto ? '开启（每天北京时间 0 点后自动领取登录积分；失败 1m→30m 退避重试）' : '关闭（daily_login_auto=false）'],
     ['HTTP 超时', '读头 10s · 读体 30s · 空闲 90s · 写超时 不设（同步生图可长跑）'],
     ['启动时间 / 运行时长', fmtTime(c.started_at) + ' · ' + fmtUptime(c.uptime_s)],
   ];
@@ -1418,6 +1437,18 @@ document.addEventListener('click', async (ev) => {
       toast('刷新失败：' + e.message, 'bad');
       btn.disabled = false; btn.textContent = old;
     }
+  } else if (act === 'claim-acc') {
+    btn.disabled = true; const old = btn.textContent; btn.textContent = '领取中…';
+    try {
+      const r = await api('/admin/accounts/' + encodeURIComponent(btn.dataset.name) + '/claim-daily', { method: 'POST' });
+      const a = r && r.account;
+      if (a && a.daily_login_today) toast(a.name + ' 今日积分已领' + (a.daily_login_result === 'claimed' ? '（本次领取）' : '（此前已领）'), 'ok');
+      else toast('领取失败：' + ((a && a.daily_login_error) || '未确认结果'), 'bad');
+      await loadAll(true);
+    } catch (e) {
+      toast('领取失败：' + e.message, 'bad');
+      btn.disabled = false; btn.textContent = old;
+    }
   } else if (act === 'task-detail') {
     openTaskDetail(btn.dataset.id);
   }
@@ -1447,6 +1478,19 @@ $('btnRefreshCredits').addEventListener('click', async () => {
     await loadAll(true);
   } catch (e) { toast('刷新失败：' + e.message, 'bad'); }
   finally { b.disabled = false; b.textContent = '刷新全部余额'; }
+});
+$('btnClaimDaily').addEventListener('click', async () => {
+  const b = $('btnClaimDaily'); b.disabled = true; b.textContent = '领取中…';
+  try {
+    const r = await api('/admin/accounts/claim-daily', { method: 'POST' });
+    const accts = (r && r.accounts) || [];
+    const okN = accts.filter(a => a.daily_login_today).length;
+    const bad = accts.filter(a => !a.daily_login_today && a.daily_login_error);
+    if (bad.length) toast('每日签到：' + okN + '/' + accts.length + ' 已领，失败 ' + bad.length + '（' + bad.map(a => a.name).join('、') + '）', 'bad');
+    else toast('每日签到：' + okN + '/' + accts.length + ' 今日已领', 'ok');
+    await loadAll(true);
+  } catch (e) { toast('领取失败：' + e.message, 'bad'); }
+  finally { b.disabled = false; b.textContent = '领取今日积分'; }
 });
 $('btnTheme').addEventListener('click', () => {
   const cur = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';

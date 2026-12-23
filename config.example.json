@@ -27,5 +27,6 @@
   "task_max_count": 2000,
   "panel_auth": "",
   "api_key_rate_limit_rpm": 600,
-  "max_waiting_requests": 32
+  "max_waiting_requests": 32,
+  "daily_login_auto": true
 }

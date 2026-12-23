@@ -50,6 +50,12 @@ type fakeSeko struct {
 	pointsTotal  float64
 	pointsUsed   float64
 
+	// 每日登录积分任务（/points/tasks/complete）：loginDone=今天已领；loginErrCode!=0 模拟上游拒绝。
+	loginDone      bool
+	loginErrCode   int
+	loginCalls     int
+	loginEncrypted bool // 最近一次请求是否带 encrypt-key（POST 必走 wasm 加密）
+
 	// 参考图/生图相关假响应
 	uploads      []fakeUpload
 	nodeSeq      int
@@ -84,6 +90,29 @@ func newFakeSeko(t *testing.T) *fakeSeko {
 		f.mu.Unlock()
 		b, _ := json.Marshal(map[string]any{"code": 200, "msg": "操作成功", "data": map[string]any{"total": total, "usedTotal": used}})
 		_, _ = w.Write(b)
+	})
+	mux.HandleFunc("/guodong-api/guodong-point-fusion/v1/points/tasks/complete", func(w http.ResponseWriter, r *http.Request) {
+		f.record(r)
+		_, _ = io.Copy(io.Discard, r.Body)
+		f.mu.Lock()
+		f.loginCalls++
+		f.loginEncrypted = r.Header.Get("encrypt-key") != ""
+		code, done := f.loginErrCode, f.loginDone
+		if code == 0 && !done {
+			f.loginDone = true
+			f.pointsTotal += 10 // 免费会员每日登录奖励 10 分
+		}
+		f.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case code != 0:
+			b, _ := json.Marshal(map[string]any{"code": code, "msg": "上游失败", "data": nil})
+			_, _ = w.Write(b)
+		case done:
+			_, _ = w.Write([]byte(`{"code":1008000001,"msg":"任务已完成，无法重复领取","data":null}`))
+		default:
+			_, _ = w.Write([]byte(`{"code":200,"msg":"领取成功","data":null}`))
+		}
 	})
 	mux.HandleFunc("/guodong-api/resource/oss/upload", func(w http.ResponseWriter, r *http.Request) {
 		f.record(r)
@@ -271,6 +300,27 @@ func (f *fakeSeko) setCheckOK(ok bool) {
 	f.mu.Lock()
 	f.checkOK = ok
 	f.mu.Unlock()
+}
+
+// setLoginDone 设置每日登录任务今天是否已领（模拟跨天：false = 新的一天还没领）。
+func (f *fakeSeko) setLoginDone(done bool) {
+	f.mu.Lock()
+	f.loginDone = done
+	f.mu.Unlock()
+}
+
+// setLoginErr 模拟登录任务接口返回业务错误码（0 = 正常）。
+func (f *fakeSeko) setLoginErr(code int) {
+	f.mu.Lock()
+	f.loginErrCode = code
+	f.mu.Unlock()
+}
+
+// loginCompleteCalls 返回 /points/tasks/complete 被调用的次数。
+func (f *fakeSeko) loginCompleteCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.loginCalls
 }
 
 // ---- 测试服务装配 ----

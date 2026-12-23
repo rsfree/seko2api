@@ -66,6 +66,12 @@ type Service struct {
 	// 管理面板（v0.5.3）：请求日志环 / 生图记录 / 积分缓存（见 panel.go）。
 	panel *panelState
 
+	// 每日登录积分自动领取（daily.go）：按账号名记录当日状态；dailyInflight 单飞；nowFn 可注入时钟（测试）。
+	dailyMu       sync.Mutex
+	daily         map[string]*dailyClaimState
+	dailyInflight map[string]chan struct{}
+	nowFn         func() time.Time
+
 	// 参考图外链下载：SSRF 守卫客户端（只允许公网地址，见 ref.go）。
 	refHTTP *http.Client
 
@@ -97,6 +103,8 @@ func NewService(cfg *Config, sk *Seko) (*Service, error) {
 		artifactBusy:  make(map[string]chan struct{}),
 		artifactSlots: make(chan struct{}, 4),
 		panel:         newPanelState(),
+		daily:         map[string]*dailyClaimState{},
+		dailyInflight: map[string]chan struct{}{},
 		refHTTP: &http.Client{
 			Timeout: 45 * time.Second,
 			Transport: &http.Transport{
@@ -155,6 +163,8 @@ func (svc *Service) Routes() http.Handler {
 	mux.HandleFunc("GET /admin/errors", svc.panelAuth(svc.handleAdminErrors))
 	mux.HandleFunc("POST /admin/accounts/refresh", svc.panelAuth(svc.handleAdminRefreshAccounts))
 	mux.HandleFunc("POST /admin/accounts/{name}/refresh", svc.panelAuth(svc.handleAdminRefreshAccount))
+	mux.HandleFunc("POST /admin/accounts/claim-daily", svc.panelAuth(svc.handleAdminClaimDaily))
+	mux.HandleFunc("POST /admin/accounts/{name}/claim-daily", svc.panelAuth(svc.handleAdminClaimDailyAccount))
 
 	return svc.withRequestLog(mux)
 }

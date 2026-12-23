@@ -12,6 +12,8 @@ package main
 //	GET  /admin/errors?days=7           错误聚合（按业务码 / HTTP 状态 / 端点）
 //	POST /admin/accounts/refresh        刷新所有账号积分余额（上游只读查询，节流）
 //	POST /admin/accounts/{name}/refresh 刷新单个账号积分余额
+//	POST /admin/accounts/claim-daily    立即领取所有账号的当日登录积分（daily.go；已领跳过、幂等）
+//	POST /admin/accounts/{name}/claim-daily 立即领取单个账号的当日登录积分
 //
 // 面板里的「生成调试」由浏览器直接带 API Key 调 /v1/* 接口完成，
 // 服务端不提供任何会消耗积分的写端点，匿名访问者无法借面板扣积分。
@@ -184,7 +186,7 @@ func (p *panelState) imageSnapshot() []imageGenRecord {
 
 // ---- 积分余额缓存（上游只读查询，带节流与单飞） ----
 
-func pointsErrText(err error) string {
+func upstreamErrText(err error) string {
 	if err == nil {
 		return ""
 	}
@@ -199,10 +201,10 @@ func pointsErrText(err error) string {
 		return "上游返回异常"
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
-		return "查询超时"
+		return "上游超时"
 	}
 	if errors.Is(err, context.Canceled) {
-		return "查询取消"
+		return "请求取消"
 	}
 	return "上游不可达"
 }
@@ -250,8 +252,36 @@ func (svc *Service) fetchAccountPoints(ctx context.Context, acc *Account) points
 	defer p.pointsMu.Unlock()
 	st := p.points[acc.Name]
 	st.Inflight = false
+	updatePointsState(st, info, err)
+	return *st
+}
+
+// refreshPointsAfterClaim 在每日登录积分领取成功后立刻回查余额（forceRefresh=true 绕过上游缓存），
+// 更新面板缓存条目；不改 Inflight / LastAttempt（这两项归 claimPointsRefresh 管）。
+func (svc *Service) refreshPointsAfterClaim(ctx context.Context, acc *Account) {
+	if svc.panel == nil || svc.sk == nil {
+		return
+	}
+	cctx, cancel := context.WithTimeout(ctx, panelRefreshTimout)
+	info, err := svc.sk.PointsForceRefresh(cctx, acc)
+	cancel()
+
+	p := svc.panel
+	p.pointsMu.Lock()
+	defer p.pointsMu.Unlock()
+	st := p.points[acc.Name]
+	if st == nil {
+		st = &pointsState{}
+		p.points[acc.Name] = st
+	}
+	updatePointsState(st, info, err)
+}
+
+// updatePointsState 把一次余额查询结果写进缓存条目（调用方持 pointsMu）。
+// 失败只记错误文本并保留旧余额；成功刷新余额并清空错误。
+func updatePointsState(st *pointsState, info *PointsInfo, err error) {
 	if err != nil {
-		st.Err = pointsErrText(err)
+		st.Err = upstreamErrText(err)
 	} else if info != nil {
 		st.HasValue = true
 		st.Total = info.Total
@@ -259,7 +289,6 @@ func (svc *Service) fetchAccountPoints(ctx context.Context, acc *Account) points
 		st.FetchedAt = time.Now()
 		st.Err = ""
 	}
-	return *st
 }
 
 // kickAccountPointsRefresh 在数据快照过期时起一个后台刷新（不阻塞页面响应）。
@@ -403,9 +432,15 @@ type accountView struct {
 	PointsUsed       *float64 `json:"points_used"`
 	PointsFetchedAt  int64    `json:"points_fetched_at,omitempty"`
 	PointsError      string   `json:"points_error,omitempty"`
-	Active           int      `json:"active"`
-	Capacity         int      `json:"capacity"`
-	Status           string   `json:"status"` // ok | warn
+	// 每日登录积分（daily.go）：daily_login_today=今天（北京时间）是否已确认领取。
+	DailyLoginToday  bool   `json:"daily_login_today"`
+	DailyLoginDate   string `json:"daily_login_date,omitempty"`
+	DailyLoginAt     int64  `json:"daily_login_at,omitempty"`
+	DailyLoginResult string `json:"daily_login_result,omitempty"` // claimed | already
+	DailyLoginError  string `json:"daily_login_error,omitempty"`
+	Active           int    `json:"active"`
+	Capacity         int    `json:"capacity"`
+	Status           string `json:"status"` // ok | warn
 }
 
 func (svc *Service) accountViews() []accountView {
@@ -449,6 +484,8 @@ func (svc *Service) accountViews() []accountView {
 			v.PointsError = ps.Err
 			v.Status = "warn"
 		}
+		v.DailyLoginToday, v.DailyLoginDate, v.DailyLoginAt, v.DailyLoginResult, v.DailyLoginError =
+			dailyLoginView(svc.dailyLoginSnapshot(acc.Name), svc.now())
 		out = append(out, v)
 	}
 	return out
@@ -1131,6 +1168,7 @@ type panelConfigView struct {
 	PanelAuthEnabled        bool   `json:"panel_auth_enabled"`
 	APIKeyRateLimitRPM      int    `json:"api_key_rate_limit_rpm"`
 	MaxWaitingRequests      int    `json:"max_waiting_requests"`
+	DailyLoginAuto          bool   `json:"daily_login_auto"`
 	UptimeS                 int64  `json:"uptime_s"`
 	StartedAt               int64  `json:"started_at"`
 }
@@ -1163,6 +1201,7 @@ func (svc *Service) configView() panelConfigView {
 		PanelAuthEnabled:        cfg.PanelAuth != "",
 		APIKeyRateLimitRPM:      cfg.APIKeyRateLimitRPM,
 		MaxWaitingRequests:      cfg.MaxWaitingRequests,
+		DailyLoginAuto:          cfg.DailyLoginAutoEnabled(),
 		UptimeS:                 int64(time.Since(start).Seconds()),
 		StartedAt:               start.Unix(),
 	}

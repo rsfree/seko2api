@@ -366,7 +366,7 @@ GET  /guodong-api/guodong-point-fusion/v1/points/tasks/check?taskType=login → 
 | `artifact_max_mb` | 单个产物大小上限（MB，默认 512） |
 | `task_retention_days` | 任务/产物保留天数（默认 7；`<0` 关闭自动清理）。超期的**终态**任务（succeeded/failed/expired/cancelled）从任务库删除并删其产物；同一期限淘汰 `/v1/videos` 内存任务、清理早于保留期的孤儿 `.mp4` 与 >1h 的 `.ark-artifact-*.tmp`。非终态与 `created_at<=0` 的脏记录不参与 |
 | `task_max_count` | 任务库条数上限（默认 2000；`<0` 关闭）。超出时从最旧的终态任务开始删（一次落盘） |
-| `panel_auth` | 管理面板 Basic Auth `"user:pass"`；**空 = 不鉴权**（本地默认）。设置后 `/panel`、`/`、`/v1/stats`、`/admin/*` 全部要求 Basic Auth（401 + `WWW-Authenticate`）；API 面（Bearer API Key）、`/healthz`、`/files/...` 不受影响。生产（公网）必须设置 |
+| `panel_auth` | 管理面板 Basic Auth `"user:pass"`；**空 = 不鉴权**（可选开关）。设置后 `/panel`、`/`、`/v1/stats`、`/admin/*` 全部要求 Basic Auth（401 + `WWW-Authenticate`，浏览器原生弹框）；API 面（Bearer API Key）、`/healthz`、`/files/...` 不受影响。线上 ai-prod 当前为空（公网直开，与 miora2api 面板一致）；需要收紧时设回 |
 | `api_key_rate_limit_rpm` | 每把 API Key 每分钟请求数（令牌桶，默认 600；`<0` 关闭）。速率 rpm/60 每秒，突发 `min(60, max(10, rpm/10))`；`/v1/*` 与 `/api/v3/*` 共用同一桶、按 key 下标隔离；超限 429 + `Retry-After` |
 | `max_waiting_requests` | 同时等待账号并发槽位的请求上限（默认 32；`<0` 不限）。槽位空闲不占名额；需要排队且已满 → 立即 429 + `Retry-After: 5`（`/v1/images/generations`、`/v1/videos`、`/api/v3/.../tasks` 三个创建入口一致） |
 | `daily_login_auto` | 每日登录积分自动领取（默认 `true`）。后台每 30s 扫描：北京时间今天未确认领取的账号调一次上游 `points/tasks/complete`（`taskType=login`），成功/已领都记为今天已领，失败按 1m→30m 指数退避；领取成功后 `forceRefresh` 回查余额。`false` 关闭（面板「领今日积分」按钮仍可手动触发） |
@@ -440,7 +440,7 @@ go test ./...     # ~4s：图片 size/别名/积分表/多图终态 + 真实加�
 | 方舟面 · 产物文件清理 | ✅ v0.5.7：保留期到期随任务清理；孤儿 `.mp4` 与残留临时文件由清扫兜底；`DELETE` 任务立即删文件 |
 | 方舟面 · 记录清理 | ✅ v0.5.7：`task_retention_days`（默认 7）/ `task_max_count`（默认 2000）后台清扫（启动一次 + 每 10 分钟）；只删终态任务，不删仍需查询的进行中任务 |
 | 限流 / 排队上限 | ✅ v0.5.7：按 API Key 令牌桶（默认 600 次/分钟）+ 等待账号槽位上限（默认 32）→ 429 + `Retry-After`；nginx 另有按 IP 的 600r/m |
-| 面板鉴权 | ✅ v0.5.7：`panel_auth`（Basic Auth）保护 `/panel`、`/`、`/v1/stats`、`/admin/*`；线上已开启 |
+| 面板鉴权 | ✅ v0.5.7 能力保留：`panel_auth`（Basic Auth）可保护 `/panel`、`/`、`/v1/stats`、`/admin/*`；**线上当前关闭（公网开放，对齐 miora2api 面板，2026-12-23）**，设回即启用 |
 | 多账号 / 积分轮换 / 管理面板 | 多账号轮询已支持；管理面板 `https://seko.1task.cn/panel`（v0.5.3，凭据脱敏，8 个视图；v0.5.7 起线上走 Basic Auth 登录；v0.5.10 对齐 miora2api：搜索/筛选/排序、对账、添加/禁用/启用/删除账号、模型重定向、余额流水、积分流水） |
 | 模型重定向 | ✅ v0.5.10：`from → to` 有序规则（`*` 通配），落 `data/panel_state.json`，三个协议面热生效（见 §2.9） |
 | 积分流水 | ✅ v0.5.10：上游官方积分明细 `GET /points/view/logs`（面板「用量与成本」按账号查看）+ 本地余额流水（每次观测到余额变化留痕，内存环 300 条） |
@@ -549,13 +549,14 @@ v0.5.10 起对齐 miora2api 面板的账号运维 / 积分流水 / 模型重定�
 设计约束（对抗审查要点）：
 
 - **不回传凭据原文**：账号 token 只给长度与 JWT `userName` 昵称；`user_id` / `clientid` 掩码；API Key 只给数量。
-- **面板鉴权（v0.5.7）**：设置 `panel_auth: "user:pass"`（或 `SEKO2API_PANEL_AUTH`）后，`/panel`、`/`、`/v1/stats`、`/admin/*` 全部要求 HTTP Basic Auth
-  （401 + `WWW-Authenticate: Basic`；用户名/密码常数时间比较）。未设置则不鉴权（本地开发默认）。
-  面板含任务 Prompt、产物下载 URL（含 `/files/{id}/{sig}` 签名）、请求日志，**公网部署必须设置 `panel_auth`**（线上 ai-prod 已开启，凭据在 `/opt/seko2api/.env`）。
+- **面板鉴权（v0.5.7，可选开关）**：设置 `panel_auth: "user:pass"`（或 `SEKO2API_PANEL_AUTH`）后，`/panel`、`/`、`/v1/stats`、`/admin/*` 全部要求 HTTP Basic Auth
+  （401 + `WWW-Authenticate: Basic`；用户名/密码常数时间比较）。未设置则不鉴权。
+  **线上 ai-prod 当前为空 = 公网直开**（2026-12-23 按用户要求与 `https://miora2api.1task.cn/panel` 对齐——miora 面板同样无鉴权开放）；
+  面板含任务 Prompt、产物签名 URL、请求日志，且 v0.5.10 起写操作（添加/删除/禁用账号、模型重定向）公网可达，需要收紧时在 `.env` 设回 `SEKO2API_PANEL_AUTH=user:pass` 并 `docker compose up -d`。
 - **面板可写面（v0.5.10）**：添加/删除/禁用/启用账号、对账、模型重定向只写 `data/panel_state.json`（0600、临时文件 + fsync + rename 原子写；文件损坏时启动报 `open panel state` 明确失败，不静默丢账号）；**不修改 config.json**（容器内是只读挂载）。面板添加的账号与 config 账号同名时 config 优先。
 - **匿名访问者无法借面板扣积分**：服务端不提供生成写端点；生成调试由浏览器带 API Key 直连 `/v1/*`。
   面板侧唯一会调上游写接口的是「领取今日登录积分」（`claim-daily`，固定 `taskType=login`，幂等、只领不花），
-  且与其余 `/admin/*` 一样受 `panel_auth` 保护（未配置时本地/open 面板可被刷该请求，但只会重复得到「已领」，无消耗）；
+  且与其余 `/admin/*` 一样可被 `panel_auth` 保护（未配置时——含当前线上——open 面板可被刷该请求，但只会重复得到「已领」，无消耗）；
   余额刷新是只读查询且服务端节流（≤1 次 / 3s / 账号）。
 - **日志不落 capability 签名**：中间件用 Go 1.22 路由模式（`r.Pattern`）作为端点名，`/files/{id}/{sig}/{name}` 的真实签名不会进日志；
   面板自身、`/admin/*`、`/v1/stats`、`/healthz` 不记录。

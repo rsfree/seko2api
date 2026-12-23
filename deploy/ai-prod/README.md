@@ -45,15 +45,21 @@ bash /opt/seko2api/nginx/apply-https.sh    # 幂等：DNS 预检 → ACME 签发
 
 ## 面板鉴权（Basic Auth）
 
-`/panel`、`/`、`/v1/stats`、`/admin/*` 由 `SEKO2API_PANEL_AUTH=user:password` 保护（compose 从 `.env` 注入）。
-凭据只存在宿主 `/opt/seko2api/.env`（0600），不进仓库、不在文档/聊天里回显：
+`SEKO2API_PANEL_AUTH=user:password`（compose 从 `.env` 注入）是可选的 Basic Auth 开关，保护 `/panel`、`/`、`/v1/stats`、`/admin/*`。
+
+**当前线上状态：为空 = 不鉴权（公网直开，与 https://miora2api.1task.cn/panel 一致）**。2026-12-23 与 miora 面板对齐后清空；
+此时面板内容（Prompt、产物/签名 URL、请求日志）与写操作（添加/删除/禁用账号、模型重定向、对账）均公网可见可达，需要收紧时设回密码即可：
 
 ```bash
-grep '^SEKO2API_PANEL_AUTH=' /opt/seko2api/.env      # 查看（user:pass）
-# 轮换：改 .env 里这一行 → docker compose up -d（只重建容器，不重新 pull）
+# 开启 / 轮换：改 .env 这一行 → docker compose up -d（只重建容器，不重新 pull）
+#   SEKO2API_PANEL_AUTH=seko:<password>
+# 关闭（当前状态）：清空值
+#   SEKO2API_PANEL_AUTH=
+grep '^SEKO2API_PANEL_AUTH=' /opt/seko2api/.env | sed 's/=.*/=<hidden-or-empty>/'
 ```
 
-未设置（空）时面板不鉴权——公网部署**必须**保留这一项。API 面（Bearer `sk-seko`）、`/healthz`、`/files/...`（capability URL）不受 Basic Auth 影响。
+开启后 `/panel` 走浏览器原生 Basic Auth 弹框（401 + `WWW-Authenticate`）；不能弹框的客户端/内嵌预览会直接显示 401 JSON。
+API 面（Bearer `sk-seko`）、`/healthz`、`/files/...`（capability URL）不受 Basic Auth 影响。
 
 ## 保留期清理与限流（P1 默认值）
 
